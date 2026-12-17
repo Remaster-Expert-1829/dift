@@ -1,134 +1,69 @@
 # Architecture Plan
 
-- Task ID: M2-001
+- Task ID: M3-001
 - Status: READY_FOR_BUILD
-- Branch assessed: main (work branch: feature/m2-001-secure-transfer)
-- Baseline inspected: fcb43f6 (M2 task preparation on main; parent dbd333b merged M1-001)
+- Branch assessed: main (work branch: feature/m3-001-multi-file-resume)
+- Baseline inspected: f2a93a6 (M3 task preparation on main; parent c21ee48 merged M2-001)
 
 ## Task interpretation
 
-M2-001 delivers "Secure direct-transfer vertical slice": pair two devices and transfer one regular file over a single TLS 1.3 control/data path with durable ACK and atomic completion. This introduces device identity (ARCH-01), TLS mutual authentication, pairing protocol (ADR-003, spoink-pair/1 ALPN), wire protocol framing (ADR-007, 32-byte fixed prefix), protocol state machine (HELLO through SESSION_RESULT), and network I/O — all new architecture domains not present in M0 or M1.
+M3-001 delivers "Multi-file delta, deduplication, and resume" — the core product value milestone. It extends M2's single-file secure transfer to multi-file batches, adds delta intelligence (receiver computes exact missing-chunk set from its verified store), cross-transfer deduplication (chunks shared across sessions occupy one blob), and persistent-state resume after sender or receiver interruption.
 
-M2 scope is one regular file, one data connection, no compression (raw codec only), no resume, no delta/dedup, no multi-file batch. Those belong to M3/M4.
+M3 scope includes: batch offers with subset selection, paged manifest and transfer plan, local cross-transfer deduplication, partial result semantics (per-file completion independent of batch), resume handshake with new capability and reconciled receipts, concurrent session coordination with path reservation, and idempotent retry with connection restart.
 
-Two critical TBDs are resolved in this plan: TBD-SEC-KEY-001 (device key algorithm) and TBD-LIMITS-001 M2-required subset (parser, frame, handshake, and connection ceilings).
+M3 does NOT include: compression beyond raw (M4), parallel data connections (M4), adaptive scheduling (M4), retention defaults (M5, TBD-OPS-RETENTION), LAN discovery, NAT traversal, relay, or GUI.
 
 ## Verified current state
 
-- agent/active-task.md points to agent/tasks/M2-001.md with status READY_FOR_ARCHITECT_ASSESSMENT.
-- main is at fcb43f6. Working tree is clean except for one unrelated untracked garbage file.
-- M1-001 is merged at dbd333b (PR #4). 62/62 tests pass; ASan/UBSan clean; clang-tidy clean.
-- M1 delivered: Rabin CDC with frozen rabin-v1 profile (polynomial=0x3da3358b4dc173, window=32, min=1024, target=16384, max=65536), SHA-256, canonical schema-1 CBOR manifests, versioned SQLite MetadataStore, durable content-addressed blob store, byte-identical reconstruction, reconcile-after-failure, reference-counted GC, and offline integration harness.
+- agent/active-task.md points to agent/tasks/M3-001.md with status READY_FOR_ARCHITECT_ASSESSMENT.
+- main is at f2a93a6. Working tree is clean except for unrelated untracked files (build/, garbled filename).
+- M2-001 is merged at c21ee48 (PR #5). All 8 CI jobs pass. Reviewer Iteration 3 APPROVED.
+- M2 delivered: Ed25519 device identity (TBD-SEC-KEY-001 resolved), self-signed certs with 0600 key permissions, TLS 1.3-only mTLS, SPKI pin verification, SAS pairing, wire protocol framing (32-byte fixed prefix, CBOR headers), protocol state machine (HELLO through SESSION_RESULT), durable CHUNK_ACK, single-file transfer with CLI send/receive. TBD-LIMITS-001 M2 subset resolved (kMaxHeaderBytes=8192, kMaxPayloadBytes=131072, kMaxManifestBytes=16MiB, kMaxPathBytes=4096, kMaxFilesPerSession=10000 with M2 runtime enforcement of 1, kMaxConcurrentSessions=4).
+- M1 delivered: Rabin CDC rabin-v1 frozen (EXP-CDC-001), SHA-256, canonical schema-1 CBOR manifests, versioned SQLite MetadataStore with WAL/FK, durable content-addressed blob store, byte-identical reconstruction, reconcile-after-failure, reference-counted GC.
 - Pinned dependencies: OpenSSL 3.6.0, SQLite 3.51.2, Catch2 3.11.0, utf8proc 2.11.3, vcpkg baseline 74e6536215718009aae747d86d84b78376bf9e09.
-- M0 support headers provide Result/Error, checked arithmetic, SHA-256 digest type, strong PeerId/TransferId/RequestId types, clock, and RAII utilities (include/spoink/support/).
-- The M1 Architect plan in this file is historical. This plan replaces it.
-- Schema 1 (schema/001_initial.sql) already includes trusted_peers, transfer_sessions, transfer_files, chunk_catalog, file_chunk_refs, session_chunks, and chunk_leases — M2 uses the existing schema without migration.
+- Schema 1 (schema/001_initial.sql) includes: schema_migrations, trusted_peers (DB-001), transfer_sessions (DB-002), transfer_files (DB-003), chunk_catalog (DB-004), file_chunk_refs (DB-005), session_chunks (DB-006), chunk_leases (DB-007).
+- No new TBD blocks M3. M4 experiments (EXP-COMP-001, EXP-SCHED-001–006) and M5 retention defaults (TBD-OPS-RETENTION) remain at their documented gates.
+- The M2 Architect plan was in this file. This plan replaces it.
 
-## TBD-SEC-KEY-001 resolution
+## Schema migration analysis
 
-### Selected algorithm: Ed25519
+**Decision: No schema migration required for M3.**
 
-**Exact specification:** Ed25519 (RFC 8032) via OpenSSL 3.6.0 EVP_PKEY_ED25519.
+The existing schema version 1 already supports all M3 requirements:
 
-**Key parameters:**
-- Key type: Ed25519 (OID 1.3.101.112)
-- Public key size: 32 bytes
-- Private key size: 32 bytes (64 bytes in expanded form)
-- Signature size: 64 bytes
-- Security level: 128-bit equivalent
+1. **Multi-file sessions:** `transfer_files` (DB-003) supports multiple rows per transfer_id with per-file state, staging_path, final_path, and terminal_error_code. `file_chunk_refs` (DB-005) records ordered chunk references per file.
 
-**Evidence and rationale:**
+2. **Resume state persistence:** `transfer_sessions` (DB-002) has `state TEXT NOT NULL` without a restrictive CHECK constraint — the domain model's `Paused` state is representable. `session_chunks` (DB-006) is explicitly "the authoritative resume progress view" per the data docs, with per-chunk state (NEEDED/IN_FLIGHT/VERIFIED/FAILED). `manifest_cbor` preserves the immutable manifest bytes for resume validation.
 
-1. **OpenSSL 3.6.0 support:** Full Ed25519 support for key generation (`EVP_PKEY_keygen` with `EVP_PKEY_ED25519`), self-signed X.509 certificate creation, and TLS 1.3 certificate authentication via the `ed25519` signature algorithm. Available since OpenSSL 1.1.1 (2018); mature in 3.x.
+3. **Delta/dedup:** `chunk_catalog` (DB-004) tracks global verified chunk state. `session_chunks` deduplicates within a session. Cross-transfer dedup is implicit: a chunk already VERIFIED in chunk_catalog from a prior transfer is never re-requested.
 
-2. **TLS 1.3 compatibility:** Ed25519 is a first-class TLS 1.3 signature algorithm (RFC 8446 §4.2.3, SignatureScheme ed25519 = 0x0807). Both client and server certificate authentication are supported.
+4. **Path reservation:** Enforceable at application level by querying `transfer_files` across active sessions for conflicting `(destination_root, relative_path)` pairs within the `accept_manifest` transaction. No structural change needed — with kMaxConcurrentSessions=4 and kMaxFilesPerSession=10000, a scan of active sessions is bounded and efficient.
 
-3. **Security strength:** 128-bit security level, meeting current best practice for new systems. Equivalent to ECDSA P-256 or RSA-3072. No known practical attacks.
+5. **Per-file partial results:** `transfer_files.state` and `transfer_files.completed_at_ms` already support independent per-file completion.
 
-4. **Deterministic signatures:** Ed25519 signatures are deterministic (no per-signature CSPRNG dependency), reducing failure modes during operation. CSPRNG is required only at key generation time.
+6. **Retry budget:** `session_chunks.attempt_count` already exists.
 
-5. **Small peer ID overhead:** The SPKI DER for Ed25519 is compact (44 bytes), producing a well-defined SHA-256 peer fingerprint.
+**Performance indexes the Builder MAY add within schema version 1** (indexes are additive and don't require migration version bumps):
+- `transfer_files(final_path)` filtered to active file states, for path reservation queries.
+- `transfer_sessions(state)` for active session counting.
 
-6. **Precedent:** Used in SSH (RFC 8709), Signal, WireGuard, and TLS 1.3 implementations.
-
-**Rejected alternatives:**
-- ECDSA P-256: equivalent security but requires CSPRNG per signature, larger signatures (≈72 bytes DER), and more complex key handling.
-- RSA-2048/3072: much larger keys (256–384 bytes) and signatures, slower operations, no advantage for self-signed peer identity.
-- Ed448: 224-bit security is excessive for this application, larger keys/signatures, slower.
-- Algorithm negotiation: rejected for M2. Both peers are under project control; a single algorithm eliminates downgrade attack surface. Future algorithm agility (e.g., post-quantum) would require a protocol minor extension or new major version.
-
-**Enforcement rules:**
-- `spoink init` generates only Ed25519 keys via OpenSSL EVP_PKEY_ED25519.
-- Private key file is written with mode 0600 (owner read/write only); the Builder must verify and reject insecure permissions on load.
-- On identity load, verify the key type is Ed25519 and the SPKI length/structure is valid. Reject any other key type with a clear error.
-- TLS context restricts `SignatureAlgorithms` to ed25519 only for both client and server certificate verification.
-- Self-signed certificate: X.509 v3, subject CN = device display name, validity = 10 years (3650 days), key usage = digitalSignature. The certificate is informational for display; trust is based on SPKI pin, not certificate chain validation.
-
-### Binding decision
-
-This is a binding M2 architectural decision. The Builder must implement Ed25519 key generation and TLS configuration exactly as specified. Any change to the selected algorithm requires Architect approval through an ADR amendment.
-
-## TBD-LIMITS-001 (M2 subset) resolution
-
-These are protocol-major-1 safety ceilings. They are absolute compiled constants. Operational defaults may be equal or lower. M3+ may widen per-session file count but the frame/parser ceilings become the protocol-major-1 compatibility contract.
-
-### Frame and parser ceilings
-
-| Parameter | Absolute ceiling | Default | Rationale |
-|---|---|---|---|
-| Frame prefix | 32 bytes (fixed) | 32 bytes | ADR-007 wire contract; not configurable |
-| Max header bytes | 8,192 (8 KiB) | 8,192 | Largest CBOR headers are HELLO/SESSION_OFFER with limits/file summaries. 8 KiB accommodates all defined message types with generous margin. Validated: HELLO with full limits map + 10,000-entry file summary would require ~400 KiB, but that is SESSION_OFFER with file summaries split from the header. Individual headers stay under 2 KiB. |
-| Max payload bytes | 131,072 (128 KiB) | 131,072 | Must accommodate rabin-v1 max_bytes=65,536 (raw codec). 128 KiB provides 2× headroom for potential future CDC profiles within protocol major 1 and for manifest parts. Compressed payloads are always ≤ raw size by protocol rule. |
-| Max manifest bytes | 16,777,216 (16 MiB) | 16,777,216 | Matches M1 offline limit (Limits::kMaxManifestBytes). Paged MANIFEST_PART frames allow this to be transferred in 128 KiB parts. |
-| Max path bytes | 4,096 | 4,096 | Matches M1 offline limit (Limits::kMaxPathBytes). Linux PATH_MAX. |
-
-**rabin-v1 compatibility confirmed:** max_bytes=65,536 < max_payload_bytes=131,072. One chunk fits one frame.
-
-### Session and connection ceilings
-
-| Parameter | Absolute ceiling | M2 default | Rationale |
-|---|---|---|---|
-| Max files per session | 10,000 | 1 (M2 single-file) | M1 kMaxFiles. M2 enforces 1; M3 raises the operational default. |
-| Max chunk references per session | 1,000,000 | 1,000,000 | M1 kMaxChunkReferences. With rabin-v1 min_bytes=1024 and max file size 256 GiB, theoretical max is ~268M; 1M is a practical safety ceiling. |
-| Max data connections per session | 8 | 1 (M2 single data connection) | ADR-005 bounded pool. M2 uses exactly one; M4 may raise operational default. |
-| Max concurrent sessions per device | 4 | 1 (M2 single session) | Resource safety. M3+ may raise. |
-| Max concurrent handshakes | 8 | 4 | Limit resource consumption from unauthenticated connections. 8 absolute allows burst during reconnection. |
-
-### Timeout ceilings
-
-| Parameter | Absolute ceiling | Default | Rationale |
-|---|---|---|---|
-| Handshake timeout | 30,000 ms | 10,000 ms | TLS 1.3 handshake + certificate exchange + HELLO on a LAN. 10s default is generous for LAN; 30s ceiling for slow/loaded devices. |
-| Connection idle timeout | 300,000 ms (5 min) | 60,000 ms | Detect dead connections. PING/PONG keepalive runs within this window. |
-| Operation timeout | 300,000 ms (5 min) | 60,000 ms | Maximum time for a single protocol operation (e.g., waiting for SESSION_ACCEPT after offer). |
-| Pairing attempt timeout | 120,000 ms (2 min) | 60,000 ms | Human SAS comparison time. One attempt per listener. |
-
-### Negotiation rules
-
-- HELLO exchanges include each peer's `limits` map with their operational values.
-- The control receiver intersects by taking the minimum of each corresponding limit.
-- No peer-advertised value above the local absolute ceiling is accepted; such values are clamped to the ceiling before intersection.
-- Negotiated limits are immutable for the session lifetime.
-
-### Binding decision
-
-These ceilings become the protocol-major-1 compatibility contract. Frame header/payload ceilings may not be reduced in a future minor version. Session/connection/timeout values are operational and may be adjusted per minor version or configuration within the absolute ceilings.
+These are implementation-level choices within the Builder's discretion.
 
 ## Proposed architecture and ownership table
 
-| Boundary | M2 owner | Component(s) | Inward contract | Depends on (M1) | Must not own |
-|---|---|---|---|---|---|
-| Identity and key management | src/identity | ARCH-01 | IC-001 | — | File authorization, manifests, protocol state |
-| Pairing protocol | src/pairing | ARCH-01 | API-001 (pairing) | IC-001 (identity store) | Normal transfer, session state |
-| TLS and connection management | src/transport | ARCH-06 | IC-006 (framing) | IC-001 (TLS config) | Session decisions, store mutations |
-| Wire protocol framing | src/protocol | ARCH-06 | IC-006 | — | Domain state, persistence |
-| Protocol state machine | src/session | ARCH-02 | IC-007 | — | Raw socket I/O, crypto |
-| Send orchestration | src/cli + session | ARCH-02/03/10 | IC-002/003/004 | M1 selection, chunking, manifest | Receiver decisions |
-| Receive orchestration | src/cli + session | ARCH-02/07/10 | IC-008/009/011 | M1 store, reconstruct, metadata | Sender policy |
-| Durable chunk commit + ACK | src/store (M1) | ARCH-07 | IC-008/009 | M1 blob store, MetadataStore | Protocol framing, network I/O |
-| Reconstruction + finalization | src/reconstruct (M1) | ARCH-07 | IC-011 | M1 reconstruction | Peer trust, scheduling |
+| Boundary | M3 owner | Component(s) | Key change from M2 | Depends on |
+|---|---|---|---|---|
+| Metadata repository | src/offline (MetadataStore) | IC-009 | Multi-file accept_manifest, load_resume, path conflict query, session pause/resume transitions, active session counting | Schema 1 (unchanged) |
+| Protocol codec | src/protocol | IC-006 | Add RESUME_REQUEST/ACCEPT/REJECT encode/decode | M2 codec (extend) |
+| Session state machine | src/session | IC-007 | Lift single-file enforcement, add resume transitions, per-file tracking, concurrent session rejection | M2 state machine (extend) |
+| Delta/dedup engine | src/session + src/offline | IC-004/IC-008/IC-009 | Compute missing chunk set from verified store; cross-transfer and within-session dedup | M1 store, M2 session |
+| Receiver orchestration | src/cli (receive) | ARCH-02/07/10 | Batch offer validation, per-file reconstruction loop, partial results, resume accept | M2 receiver (extend) |
+| Sender orchestration | src/cli (send) | ARCH-02/03/10 | Multi-file selection/manifest, resume initiation | M2 sender (extend) |
+| Concurrent coordination | src/session + src/cli | ARCH-02 | Session count enforcement, path reservation, conflict rejection | MetadataStore |
+| Transport | src/transport | ARCH-06 | Unchanged — M3 uses the same single control + single data connection model | M2 transport (unchanged) |
+| Identity and pairing | src/identity, src/pairing | ARCH-01 | Unchanged | M2 identity (unchanged) |
 
-### Dependency direction
+### Dependency direction (unchanged from M2)
 
 ```text
 CLI / transport adapters
@@ -146,256 +81,454 @@ M1 offline engine (selection, chunking, manifest, store, reconstruct)
 support (Result, types, checked_math, clock, RAII)
 ```
 
-OpenSSL, SQLite, and utf8proc are wrapped at their boundaries. Domain types and protocol state machine do not depend on transport or persistence implementation.
+## Delta and deduplication query strategy
+
+### Missing-chunk computation
+
+After the receiver accepts a manifest and persists the session graph (session, files, chunk references) in one transaction, it computes the exact missing-chunk set:
+
+1. **Session-chunk population:** Insert unique chunk hashes from accepted `file_chunk_refs` into `session_chunks` with initial state derived from `chunk_catalog`:
+   - If `chunk_catalog.state = 'VERIFIED'` for this hash → `session_chunks.state = 'VERIFIED'`
+   - Otherwise → `session_chunks.state = 'NEEDED'`
+   This runs within the same `accept_manifest` transaction, ensuring atomicity.
+
+2. **Missing set query:** `SELECT chunk_hash FROM session_chunks WHERE transfer_id = ? AND state = 'NEEDED'`.
+
+3. **TRANSFER_PLAN generation:** Page the missing hashes into one or more TRANSFER_PLAN messages. The first part carries the session_capability (32-byte CSPRNG, memory-only). `plan_final = true` on the last part.
+
+### Cross-transfer deduplication
+
+The `chunk_catalog` is global across all sessions. A chunk verified by session A is VERIFIED in the catalog. When session B's manifest references the same hash, `accept_manifest` finds it verified and marks the session_chunk as VERIFIED. Result: zero-payload transfer for unchanged content.
+
+### Within-session deduplication
+
+Multiple files in the same manifest may reference the same chunk hash. `session_chunks` has PRIMARY KEY `(transfer_id, chunk_hash)`, so a hash appears once per session regardless of how many files reference it. The chunk is transferred once; all file references resolve to the same verified blob.
+
+### Verification flow
+
+When a chunk is received and verified:
+1. Install blob in content store (M1 `install_verified_chunk`)
+2. Upsert chunk_catalog to VERIFIED
+3. Update session_chunks state to VERIFIED
+4. Send CHUNK_ACK
+
+When all chunks for a file are VERIFIED (all file_chunk_refs resolve to VERIFIED session_chunks), the file is eligible for reconstruction.
+
+### Resume missing-set recomputation
+
+On resume, chunks in states `NEEDED`, `IN_FLIGHT`, or `FAILED` are re-categorized:
+- `IN_FLIGHT` → check chunk_catalog: if VERIFIED, mark VERIFIED in session_chunks (crash after blob install but before session_chunk update); otherwise mark NEEDED
+- `FAILED` → mark NEEDED (retry within budget; attempt_count preserved)
+- `NEEDED` → remains NEEDED
+
+The reconciled missing set is `SELECT chunk_hash FROM session_chunks WHERE transfer_id = ? AND state = 'NEEDED'`.
+
+## Batch session lifecycle
+
+### Offer validation (receiver)
+
+When SESSION_OFFER arrives with multiple files:
+1. Validate file_count ≤ negotiated kMaxFilesPerSession (M3 widens from M2's runtime 1 to full negotiated limit, up to absolute ceiling 10000)
+2. Validate logical_bytes against available storage (bounded check)
+3. Validate each file path: normalized, contained below destination root, no duplicates within the offer
+4. Check path reservation conflicts: query active (non-terminal) sessions' accepted files for the same (destination_root, relative_path) — reject conflicting files
+5. Check existing destination: without overwrite_requested, reject files that already exist at the final path
+6. Present remaining valid files for operator approval
+
+### Subset acceptance
+
+The receiver MAY accept a subset of offered files. `SESSION_ACCEPT.accepted_file_ids` lists exactly the accepted files. Rejected files:
+- Are marked `REJECTED` in transfer_files but retained for result reporting
+- Do not acquire chunk references or trigger payload requests
+- Produce per-file rejection reasons in the eventual result
+
+### Per-file state tracking
+
+Each file in transfer_files progresses independently through: `Pending → Transferring → Reconstructing → Verifying → Completed` (or to `Paused`, `Failed`, `Cancelled`).
+
+A file becomes eligible for reconstruction when every chunk referenced by its file_chunk_refs resolves to a VERIFIED session_chunk. Files complete independently — a fast small file completes before a large file.
+
+### Partial result semantics
+
+- FILE_RESULT is sent per-file as each completes (or fails)
+- Completed files are NEVER rolled back because another file fails
+- SESSION_RESULT aggregates: overall state, per-state file counts, bytes transferred/reused
+- Overall "Completed" requires ALL accepted files completed; otherwise "Partial" or "Failed"
+- Exit status distinguishes completed, partial, paused/resumable, failed, and cancelled
+
+## Resume protocol design
+
+### State machine transitions
+
+```text
+                    ┌─── RESUME_REQUEST(transfer_id, manifest_digest) ───┐
+                    │                                                     ↓
+Sender:  kReady ────┤                                            Receiver: kReady
+                    │                                                     │
+                    │    ┌─────────────── verify ────────────────┐        │
+                    │    │  peer_id match?                       │        │
+                    │    │  transfer_id exists?                  │        │
+                    │    │  manifest_digest match?               │        │
+                    │    │  session state = PAUSED?              │        │
+                    │    │  protocol compatible?                 │        │
+                    │    └────────────────┬─────────────────────┘        │
+                    │               pass / fail                          │
+                    │              ↙         ↘                           │
+                    │  RESUME_ACCEPT    RESUME_REJECT                    │
+                    │  (new_cap,        (reason)                         │
+                    │   missing_hashes)                                   │
+                    ↓                                                     │
+Sender:  kTransferring ◄───────────────────────────────────────────────┘
+(continue from missing set)
+```
+
+### New state machine inputs and effects
+
+**Inputs:**
+- `ResumeRequest` — sender initiates resume after re-connecting
+- `ResumeAccepted` — receiver response with new capability and missing set
+- `ResumeRejected` — receiver response with reason
+
+**Effects:**
+- `EffResumeReceived` — notify application of resume request for processing
+- `EffResumeResult` — resume accepted or rejected
+
+**State transitions:**
+- Sender: `kReady` → (send RESUME_REQUEST) → `kResumePending` → (receive RESUME_ACCEPT) → `kTransferring`
+- Sender: `kResumePending` → (receive RESUME_REJECT) → `kError` or `kReady` (may start new session)
+- Receiver: `kReady` → (receive RESUME_REQUEST) → `kResumePending` → (local decision) → send RESUME_ACCEPT/REJECT → `kTransferring` or `kReady`
+
+### Capability rotation
+
+- On resume, the receiver generates a NEW 32-byte CSPRNG session_capability
+- The old capability is invalidated (memory-only; never persisted)
+- RESUME_ACCEPT carries the new capability
+- All subsequent DATA_BIND must use the new capability
+- Constant-time comparison applies
+
+### Resume rejection reasons
+
+From API-009: `SESSION_NOT_FOUND`, `PEER_MISMATCH`, `MANIFEST_MISMATCH`, `SESSION_EXPIRED`, `SESSION_TERMINAL`, `PROTOCOL_INCOMPATIBLE`. Each is stable, non-sensitive, and actionable.
+
+### Persistence for resume
+
+No new persistence is required. The existing schema supports:
+- `transfer_sessions.state = 'PAUSED'` with manifest_cbor preserved
+- `session_chunks` tracks per-chunk verified/needed state
+- `transfer_files` tracks per-file completion state
+- Startup reconciliation (M1) transitions active sessions to PAUSED and reconciles chunk states
+
+## Concurrent session coordination
+
+### Session limit enforcement
+
+- kMaxConcurrentSessions = 4 (absolute ceiling from TBD-LIMITS-001)
+- Enforced at offer acceptance: count non-terminal sessions before accepting
+- Exceeding the limit → SESSION_REJECT with reason `RECEIVER_BUSY`
+
+### Path reservation mechanism
+
+- Path reservation is established at offer acceptance time, within the `accept_manifest` transaction
+- Before accepting files, the receiver queries all non-terminal sessions' `transfer_files` for conflicting `(destination_root, relative_path)` pairs
+- If a conflict exists, the conflicting file is rejected with reason `DEST_RESERVED` — not the entire session
+- Reservation is released when the file reaches a terminal state (Completed, Failed, Cancelled)
+- v1 policy: later conflicting offer is rejected (no waiting/queuing)
+
+### Fair bounded operation
+
+- Concurrent sessions share the single TLS listener and store
+- SQLite WAL mode permits concurrent reads; short write transactions minimize contention
+- Chunk store blob operations are keyed by content hash; concurrent identical installs resolve via atomic rename (existing behavior from M1)
 
 ## Format, protocol, and data-flow boundaries
 
-1. **Identity creation flow:** `spoink init` → generate Ed25519 key pair via OpenSSL EVP → write private key PEM to `<state-root>/identity/device.key` with mode 0600 → create self-signed X.509 certificate → write certificate PEM to `<state-root>/identity/device.crt` → compute SPKI SHA-256 fingerprint → display peer ID. On subsequent init, load existing identity and display peer ID (unless `--reset-identity`).
+1. **Wire protocol is unchanged.** All M3-relevant messages (SESSION_OFFER, SESSION_ACCEPT, SESSION_REJECT, MANIFEST_BEGIN/PART/END, TRANSFER_PLAN, CHUNK_PUT, CHUNK_ACK, CHUNK_NACK, FILE_RESULT, SESSION_RESULT, RESUME_REQUEST, RESUME_ACCEPT, RESUME_REJECT, CANCEL) are defined in the approved protocol-major-1 contract (docs/06_contracts/06_01_wire_protocol.md). The plan interprets and constrains; it does not redesign the protocol.
 
-2. **Pairing flow:** Listener opens TLS server socket with `spoink-pair/1` ALPN, presenting device certificate but not requiring verified peer → initiator connects with `spoink-pair/1` ALPN → both exchange PAIR_HELLO with `peer_id` and 32-byte `attempt_nonce` → derive SAS from TLS exporter `EXPORTER-Spoink-Pairing-v1` with context `min(peer_id)||max(peer_id)||min(nonce)||max(nonce)` → display 5-character hex SAS `AA-BBB` → both prompt user → exchange PAIR_CONFIRM → if both accepted, persist pin in DB-001 `trusted_peers` and exchange PAIR_RESULT `PAIRED` → close pairing connection. If either rejects or error, send PAIR_RESULT `REJECTED`, persist nothing, close. One attempt per listener.
+2. **Manifest format is unchanged.** Schema-1 canonical CBOR with file_id ordering, path sorting, chunk ordinals. Multi-file manifests are the natural case.
 
-3. **Normal connection flow:** TLS 1.3 mTLS with `spoink/1` ALPN → verify pinned SPKI fingerprint against DB-001 `trusted_peers` (non-revoked) → exchange HELLO with limits/capabilities → negotiate minor version and intersect limits.
+3. **Resume requires same manifest.** RESUME_REQUEST carries transfer_id and manifest_digest. The receiver matches both against the PAUSED session. Any mismatch → RESUME_REJECT.
 
-4. **Transfer flow (M2 single file):**
-   - Sender: select one file → chunk with rabin-v1 profile via M1 engine → build canonical manifest → connect to receiver → SESSION_OFFER with file summary → receive SESSION_ACCEPT with transfer_id → send MANIFEST_BEGIN/PART/END → receive TRANSFER_PLAN with missing chunk hashes → open one data connection → DATA_BIND with capability → send CHUNK_PUT for each missing chunk → receive CHUNK_ACK for each → receive FILE_RESULT → receive SESSION_RESULT → close.
-   - Receiver: listen → accept mTLS connection → validate offer → accept → receive manifest → validate and persist graph (IC-009) → compute missing chunks (all for new transfer) → send TRANSFER_PLAN → receive DATA_BIND → for each CHUNK_PUT: decode (raw only in M2), verify hash/length, install via M1 store (IC-008), commit receipt (IC-009), send CHUNK_ACK → reconstruct file (IC-011) → verify whole-file SHA-256 → finalize (IC-011) → send FILE_RESULT → send SESSION_RESULT.
+4. **Session capability rotation on resume.** The old capability is invalidated; the new one is delivered in RESUME_ACCEPT. No persistence of capabilities.
 
-5. **Durable ACK semantics:** ACK is sent only after the chunk blob is atomically installed in the content store AND the session receipt is committed in SQLite. This is the existing M1 commit ordering (blob flush → rename → dir flush → DB transaction → ACK). A crash before ACK causes safe retry; a crash after ACK preserves the chunk.
+5. **kMaxFilesPerSession operational default raised from 1 to 10000.** The absolute ceiling (10000) is unchanged. M2 enforced 1 at runtime; M3 widens to the full negotiated limit. The limit is intersected via HELLO negotiation as established in M2.
 
-6. **No partial final file:** The VerifiedStagingFile type from M1 already prevents finalization of unverified staging data. The staging file is never visible at the destination path until atomic rename after whole-file verification succeeds.
+6. **One control connection + one data connection.** M3 does not add parallel data connections (M4). The bounded pool size remains 1.
+
+7. **Raw codec only.** M3 does not add compression (M4). The codec field in CHUNK_PUT remains "raw".
 
 ## Reviewable implementation slices and exact sequence
 
-Each slice leaves CMake/CI and all prior tests passing, adds focused tests first, and is independently inspectable. The Builder may make coherent commits or report checkpoints; the complete M2 review remains mandatory.
+Each slice leaves CMake/CI and all prior tests passing, adds focused tests, and is independently inspectable.
 
-### Slice 1 — Identity initialization and key management
+### Slice 1 — Metadata store M3 operations
 
-Implement ARCH-01 identity creation:
-- Ed25519 key pair generation via OpenSSL 3.6.0 `EVP_PKEY_keygen(EVP_PKEY_ED25519)`
-- Self-signed X.509v3 certificate creation (CN=display name, validity=10y, keyUsage=digitalSignature)
-- Private key PEM write with mode 0600 and permission verification on load
-- Certificate PEM write
-- SPKI SHA-256 fingerprint computation (peer ID derivation)
-- `load_or_create_identity()` (IC-001): create if absent, load if present, reject if wrong type
-- Weak key rejection: only Ed25519 accepted; any other EVP_PKEY type is an error
-- Key/cert file integrity verification on load
+Extend MetadataStore (IC-009) with M3-specific domain operations:
 
-**Files:** `include/spoink/identity/identity.h`, `src/identity/identity.cpp`, tests.
-**Gate:** Generate key, create cert, compute peer ID matching hex display; reject non-Ed25519 keys; reject insecure permissions; load existing identity idempotently; no private key in stdout/logs (TEST-SEC-007 subset).
+- `accept_manifest(peer, destination, manifest, file_decisions)` — multi-file variant: insert session, all accepted files, file_chunk_refs, and populate session_chunks with initial state (VERIFIED for chunks already in catalog, NEEDED otherwise) in one transaction. Rejected files are recorded but acquire no chunk references.
+- `load_resume_state(peer_id, transfer_id, manifest_digest)` — load session state, reconcile session_chunks (IN_FLIGHT→re-check catalog; FAILED→NEEDED within budget), return current missing hashes and per-file states.
+- `query_path_conflicts(destination_root, candidate_paths, exclude_transfer_id)` — return conflicting paths from active sessions.
+- `count_active_sessions()` — count non-terminal sessions for limit enforcement.
+- `transition_session(id, expected_state, new_state, reason)` — CAS state transition.
+- `mark_file_complete(transfer_id, file_id, state)` — per-file terminal state.
 
-### Slice 2 — Pairing protocol and trust management
+**Files:** `include/spoink/offline/offline.h` (extend MetadataStore), `src/offline/offline.cpp`, tests.
+**Gate:** Multi-file acceptance round-trips correctly. Resume state load returns accurate missing set after simulated chunk receipts. Path conflict detection catches cross-session overlaps. Session counting is accurate. CAS transitions reject stale expected state.
 
-Implement API-001 pairing and peer trust:
-- TLS server/client setup with `spoink-pair/1` ALPN, presenting device certificate, provisional acceptance
-- PAIR_HELLO exchange with peer_id and attempt_nonce validation
-- TLS exporter SAS derivation: `SSL_export_keying_material()` with label `EXPORTER-Spoink-Pairing-v1`
-- SAS display: 20-bit → 5-hex-char `AA-BBB` format
-- PAIR_CONFIRM and PAIR_RESULT exchange
-- Pin persistence in DB-001 trusted_peers (IC-001 `pin_peer()`)
-- Revocation (IC-001 `revoke_peer()`) — local, immediate for new connections
-- Single-attempt listener enforcement
-- Same-key certificate renewal acceptance (SPKI pin unchanged)
-- New-key rejection requiring re-pairing
+### Slice 2 — Protocol codec — resume messages
 
-**Depends on:** Slice 1 (identity), M1 MetadataStore (DB-001 table exists in schema 1).
-**Files:** `include/spoink/pairing/pairing.h`, `src/pairing/pairing.cpp`, tests.
-**Gate:** TEST-SEC-001 (MITM proxy → different SAS), TEST-SEC-002 (unknown/revoked/changed identity rejection), TEST-SEC-004 (revocation confirmation, no secret output), TEST-E2E-001 (pair through loopback TLS).
+Add encode/decode functions for the three resume messages:
 
-### Slice 3 — Wire protocol framing and codec
+- `encode_resume_request(ResumeRequestMsg)` / `decode_resume_request(bytes)`
+- `encode_resume_accept(ResumeAcceptMsg)` / `decode_resume_accept(bytes)`
+- `encode_resume_reject(ResumeRejectMsg)` / `decode_resume_reject(bytes)`
 
-Implement IC-006 protocol codec:
-- 32-byte frame prefix serializer/deserializer with all fields (magic SPNK, major, minor, channel, message_type, flags, reserved, header_length, payload_length, request_id)
-- Frame prefix validation: magic, version range, channel range, reserved=0, lengths against negotiated/absolute ceilings
-- CBOR header decoder for each message type (schema-aware, deterministic)
-- CBOR header encoder for each message type
-- Partial TCP read state machine: accumulate exactly prefix+header+payload bytes before dispatching
-- Limit-first allocation: validate header_length and payload_length against absolute ceilings before allocating buffers
-- Unknown required message type → PROTOCOL_UNKNOWN_MESSAGE error
-- All absolute ceiling constants as compiled values
+Message structs:
+```cpp
+struct ResumeRequestMsg {
+  std::array<std::byte, 16> transfer_id{};
+  std::array<std::byte, 32> manifest_digest{};
+  std::array<std::byte, 32> sender_peer_id{};
+};
 
-**Files:** `include/spoink/protocol/framing.h`, `src/protocol/framing.cpp`, `include/spoink/protocol/codec.h`, `src/protocol/codec.cpp`, tests, fuzz corpus.
-**Gate:** Fuzz corpus for prefix/CBOR parsing with sanitizers; golden frame fixtures across GCC/Clang and debug/release; TEST-SEC-006 (oversized lengths, malformed CBOR, reserved nonzero); correct partial-read reassembly.
+struct ResumeAcceptMsg {
+  std::array<std::byte, 16> transfer_id{};
+  std::array<std::byte, 32> session_capability{};
+  std::vector<std::uint32_t> accepted_file_states;  // per-file current state
+  std::uint32_t plan_part{0};
+  bool plan_final{true};
+  std::vector<std::array<std::byte, 32>> missing_chunk_hashes;
+};
 
-### Slice 4 — Protocol state machine
+struct ResumeRejectMsg {
+  std::array<std::byte, 16> transfer_id{};
+  std::string reason;  // SESSION_NOT_FOUND, PEER_MISMATCH, etc.
+};
+```
 
-Implement IC-007 session controller:
-- Deterministic state machine driven by typed messages and effect callbacks
-- HELLO exchange and capability/limits negotiation (API-002)
-- SESSION_OFFER/ACCEPT/REJECT (API-003, API-004)
-- MANIFEST_BEGIN/PART/END paged transfer (API-005)
-- TRANSFER_PLAN (API-006)
-- CHUNK_PUT/ACK/NACK (API-007, API-008)
-- FILE_RESULT (API-011)
-- SESSION_RESULT (API-011)
-- CANCEL (API-010)
-- ERROR (any channel)
-- PING/PONG keepalive (API-010)
-- Message ordering enforcement: HELLO first, then session messages in order, one active session
-- Effect-based I/O: state machine produces effects (send, persist, prompt, timer); tests drive without sockets/filesystems
-- One-session binding per connection
+**Depends on:** M2 codec (extends).
+**Files:** `include/spoink/protocol/codec.h`, `src/protocol/codec.cpp`, tests, fuzz corpus additions.
+**Gate:** Round-trip encode/decode for all resume messages. Fuzz targets cover resume message decoders. Malformed resume messages rejected cleanly.
 
+### Slice 3 — State machine — multi-file and resume extensions
+
+Extend SessionStateMachine (IC-007):
+
+- **Lift single-file enforcement:** Remove M2 runtime check that rejects file_count > 1 in SESSION_OFFER handling. The negotiated kMaxFilesPerSession limit is enforced instead.
+- **Per-file tracking:** Add file completion counter. FILE_RESULT messages update per-file state. Reconstruct eligibility is determined by application layer, not the state machine.
+- **Resume states:** Add `kResumePending` state. New transitions:
+  - Sender: `kReady` → StartResume input → `kResumePending` (sends RESUME_REQUEST)
+  - Sender: `kResumePending` → RESUME_ACCEPT received → `kTransferring` (emits EffResumeAccepted with new plan)
+  - Sender: `kResumePending` → RESUME_REJECT received → `kError` (emits EffResumeRejected)
+  - Receiver: `kReady` → RESUME_REQUEST received → `kResumePending` (emits EffResumeReceived)
+  - Receiver: `kResumePending` → LocalResumeAccept input → sends RESUME_ACCEPT → `kTransferring`
+  - Receiver: `kResumePending` → LocalResumeReject input → sends RESUME_REJECT → `kReady`
+- **Concurrent session rejection:** When the application determines concurrent limit is reached, the state machine handles LocalReject with appropriate error.
+
+New inputs:
+```cpp
+struct StartResume {
+  support::PeerId peer_id;
+  protocol::ResumeRequestMsg request;
+};
+struct LocalResumeAccept {
+  protocol::ResumeAcceptMsg accept;
+};
+struct LocalResumeReject {
+  protocol::ResumeRejectMsg reject;
+};
+```
+
+New effects:
+```cpp
+struct EffResumeReceived {
+  protocol::ResumeRequestMsg request;
+};
+struct EffResumeAccepted {
+  protocol::ResumeAcceptMsg accept;
+};
+struct EffResumeRejected {
+  protocol::ResumeRejectMsg reject;
+};
+```
+
+**Depends on:** Slice 2 (resume message types).
 **Files:** `include/spoink/session/state_machine.h`, `src/session/state_machine.cpp`, tests.
-**Gate:** All state transitions tested; illegal message ordering produces PROTOCOL_STATE error; deterministic behavior for same input sequence; session state matches domain model states (Offered→Accepted→Transferring→Verifying→Completed and error paths).
+**Gate:** All M2 state transitions still pass. Multi-file SESSION_OFFER accepted with file_count > 1. Resume happy path: request → accept → transferring. Resume rejection: request → reject → error. Illegal resume sequence (e.g., resume in kTransferring) produces PROTOCOL_STATE. Deterministic for same input sequence.
 
-### Slice 5 — Transport layer and connection binding
+### Slice 4 — Delta/dedup engine and receiver batch orchestration
 
-Implement ARCH-06 TLS transport:
-- TLS 1.3 connection setup with `spoink/1` ALPN for normal mode
-- mTLS enforcement: both peers present certificates, verify pinned SPKI fingerprint
-- Listener with configurable address/port, handshake timeout, concurrent handshake limit
-- DATA_BIND / DATA_BIND_RESULT exchange for data connections (API-007)
-- Session capability generation (32-byte CSPRNG), constant-time comparison, memory-only lifetime
-- Connection idle timeout and PING/PONG scheduling
-- Connection pool management (1 data connection for M2)
-- TLS context configuration: TLS 1.3 only, ed25519 signature algorithm only, no 0-RTT, no TLS compression
+Implement the receiver's multi-file transfer lifecycle:
 
-**Depends on:** Slices 1–4.
-**Files:** `include/spoink/transport/connection.h`, `src/transport/connection.cpp`, tests.
-**Gate:** TEST-SEC-003 (wrong/expired/crossed capability rejection, excessive data connections), TEST-INT-004 (control + data TLS binding to one session), handshake timeout enforcement, concurrent handshake limit.
+- **Delta computation:** After accept_manifest, build TRANSFER_PLAN from session_chunks with state=NEEDED. Deduplicate: same hash across files produces one TRANSFER_PLAN entry. Cross-transfer dedup: chunks already VERIFIED in chunk_catalog are never requested.
+- **Paged TRANSFER_PLAN:** If missing set exceeds a reasonable page size (e.g., negotiated limits), page into multiple TRANSFER_PLAN messages with plan_part/plan_final.
+- **Multi-file offer validation:** Validate all file paths, check path reservations, check existing destinations, enforce kMaxFilesPerSession.
+- **Per-file reconstruction:** As chunks arrive, track per-file completion. When all chunks for a file are verified, reconstruct and finalize that file. Send FILE_RESULT immediately.
+- **Partial result semantics:** Completed files are never rolled back. If a file fails reconstruction, other files continue.
+- **Path reservation:** Within accept_manifest transaction, query active sessions for conflicting paths. Reject conflicting files.
+- **Active session counting:** Reject offers when kMaxConcurrentSessions is reached.
 
-### Slice 6 — Send and receive orchestration with CLI
+**Depends on:** Slices 1, 2, 3, M1 offline engine.
+**Files:** `src/cli/main.cpp` (receiver path, significantly refactored), potentially extract receiver logic to `src/receive/receiver.h`/`.cpp`.
+**Gate:** TEST-INT-002 (multi-file transfer), TEST-INT-003 (receiver rejects one path while others succeed), TEST-INT-007 (cross-transfer chunk reuse), TEST-E2E-003 (unchanged re-transfer sends zero payload; edited re-transfer sends exact missing).
 
-Implement end-to-end transfer orchestration:
-- **Sender CLI (`spoink send`):** File selection (M1 IC-002, single file for M2), chunk with rabin-v1 (M1 IC-003), build manifest (M1 IC-004), connect, offer, send manifest parts, stream CHUNK_PUT, track ACKs, display progress, report result.
-- **Receiver CLI (`spoink receive`):** Listen, authenticate, display offer and prompt approval (default reject), accept, receive and validate manifest, persist graph (M1 IC-009 `accept_manifest`), compute missing set, send TRANSFER_PLAN, receive and validate CHUNK_PUT, durable commit (M1 IC-008 `commit_verified_chunk`), send CHUNK_ACK, reconstruct (M1 IC-011), verify whole-file SHA-256, finalize (M1 IC-011), send FILE_RESULT/SESSION_RESULT.
-- **CLI (`spoink init`, `spoink pair`):** Thin wrappers around identity and pairing modules.
-- **CLI (`spoink peers list/revoke`):** Display peer info, revoke with confirmation.
+### Slice 5 — Multi-file sender and resume initiation
 
-**Depends on:** Slices 1–5 and M1 offline engine.
-**Files:** `src/cli/` commands, `include/spoink/send/sender.h`, `src/send/sender.cpp`, `include/spoink/receive/receiver.h`, `src/receive/receiver.cpp`, tests.
-**Gate:** TEST-INT-001 (pair + transfer empty/small file), TEST-E2E-002 single-file subset (byte-identical output), TEST-E2E-004 (existing destination reject and overwrite).
+Extend the sender for multi-file and resume:
 
-### Slice 7 — Durable ACK, fault tolerance, and whole-file verification
+- **Multi-file CLI:** `spoink send <receiver-address> <file-or-directory>...` accepts multiple paths. Directories are recursively enumerated (M1 `select_files`). Normalized relative paths form the manifest.
+- **Multi-file manifest:** Build canonical manifest with multiple files sorted by path. Chunk and hash each file. Install chunks to local store for retrieval during send.
+- **Resume detection and initiation:** If the sender has a record of a prior PAUSED session for the same peer and manifest_digest, offer to resume. Send RESUME_REQUEST instead of SESSION_OFFER.
+- **Resume handling:** On RESUME_ACCEPT, receive new capability and missing chunk list. Continue sending only missing chunks. On RESUME_REJECT, fall back to new SESSION_OFFER.
+- **Progress display:** Show per-file and overall progress for multi-file transfers.
 
-Harden the transfer path with fault injection:
-- Verify ACK-after-durable-commit invariant at every boundary
-- Fault injection: terminate/fail before temp write, during write, before flush, before rename, before DB commit, before ACK send, during reconstruction, during finalization
-- Verify: no partial final file after any crash point
-- Verify: acknowledged chunks survive restart via M1 reconciliation
-- Verify: corrupt/malformed frames → rejection without crash
-- Verify: idempotent chunk resubmission after lost ACK (FR-019)
-- Empty file transfer (zero chunks, SHA-256 of empty input)
+**Depends on:** Slices 1–4, M1 offline engine.
+**Files:** `src/cli/main.cpp` (sender path, refactored), potentially extract to `src/send/sender.h`/`.cpp`.
+**Gate:** Multi-file send E2E (3+ files, mixed sizes). Resume handshake: connect → RESUME_REQUEST → RESUME_ACCEPT → continue. Resume rejection: connect → RESUME_REQUEST → RESUME_REJECT → new session. Directory recursive send.
 
-**Depends on:** Slice 6.
-**Files:** Fault injection tests, extended integration tests.
-**Gate:** TEST-FAULT-001 (connection drop at multiple points; resume not in M2 but state must be correct), TEST-FAULT-002 (chunk store durable boundaries), TEST-FAULT-003 (reconstruction/finalization), TEST-FAULT-004 (disk-full/permission), TEST-FAULT-005 (lost ACK → idempotent retry), TEST-FAULT-006 (corrupt blob → quarantine).
+### Slice 6 — Fault tolerance, resume recovery, and idempotent retry
 
-### Slice 8 — Integration, golden fixtures, and M2 closure
+Harden the resume and multi-file paths with fault injection:
+
+- **Startup reconciliation extension:** Mark active sessions PAUSED on startup (extend M1 reconciliation). Reconcile session_chunks: IN_FLIGHT → re-check catalog → NEEDED or VERIFIED.
+- **Resume after sender kill:** Sender crashes during transfer → restart → connect → RESUME_REQUEST → receiver loads PAUSED session, reconciles chunks → RESUME_ACCEPT with current missing set → transfer completes.
+- **Resume after receiver kill:** Receiver crashes during transfer → reconcile on restart → sender reconnects → RESUME_REQUEST → reconcile → RESUME_ACCEPT → transfer completes.
+- **Capability rotation verification:** Old capability rejected after resume; new capability works.
+- **Idempotent chunk resubmission:** Duplicate CHUNK_PUT for already-verified hash returns ALREADY_PRESENT. Lost ACK → resubmit → one blob/one receipt.
+- **Connection drop at multiple points:** Drop control/data connection at each transfer phase. Only unacknowledged work retries. Retry budgets count across reconnections.
+- **Partial multi-file failure:** Kill during multi-file transfer. Completed files survive. Resume completes remaining files.
+
+**Depends on:** Slices 1–5.
+**Files:** Fault injection tests, resume integration tests.
+**Gate:** TEST-FAULT-001 (connection drop + resume), TEST-FAULT-005 (lost ACK → idempotent retry), TEST-E2E-005 (kill sender/receiver → resume to identical outputs).
+
+### Slice 7 — Integration, E2E, and M3 closure
 
 Bring everything together for acceptance:
-- Two-process loopback E2E tests: empty, small (< min_bytes), and large (multiple chunks) single files
-- Unknown/changed peer rejection E2E
-- Corrupt/malformed frame rejection E2E
-- Protocol-major-1 golden frame fixtures: freeze representative frames for HELLO, SESSION_OFFER, CHUNK_PUT, CHUNK_ACK, FILE_RESULT, SESSION_RESULT; verify cross-build (GCC/Clang, debug/release)
-- Documentation updates: CLI examples for init/pair/send/receive, key policy (Ed25519), absolute parser ceilings, operational pairing runbook
-- Limits verification: confirm rabin-v1 max_bytes fits negotiated payload ceiling
-- Update traceability, risks, readiness, and consistency review docs
-- M2 Builder report in agent/builder/implementation-report.md
 
-**Depends on:** Slices 1–7.
-**Files:** Tests, documentation, golden fixtures.
-**Gate:** All M2 acceptance evidence items 1–10 from agent/tasks/M2-001.md. Independent Reviewer PASS required for item 11.
+- **Multi-file E2E:** Transfer 3+ files of mixed sizes. All SHA-256 verified. Directory recursive transfer.
+- **Unchanged re-transfer:** Send same files again. Receiver requests zero chunks. Zero payload bytes transferred.
+- **Edited re-transfer:** Modify one file, resend. Receiver requests only changed chunks. Unchanged file chunks reused.
+- **Concurrent destination conflict:** Two sessions target the same path. Second is rejected deterministically.
+- **Partial batch failure:** Inject file-level failure (e.g., staging write error). Completed files survive. Per-file status accurate.
+- **Resume after sender kill:** TEST-E2E-005.
+- **Resume after receiver kill:** TEST-E2E-005.
+- **Concurrent session limit:** Attempt session when kMaxConcurrentSessions reached. Rejected with RECEIVER_BUSY.
+- **Golden fixtures:** Extend protocol-major-1 golden frames with RESUME_REQUEST, RESUME_ACCEPT, RESUME_REJECT. Verify cross-build.
+- **Documentation updates:** Trace actual error codes/state transitions, schema/query/index evidence, CLI multi-file/resume examples.
+- **Update traceability, risks, readiness, and consistency review docs.**
+- **M3 Builder report in agent/builder/implementation-report.md.**
+
+**Depends on:** Slices 1–6.
+**Files:** E2E tests, integration tests, documentation, golden fixtures, builder report.
+**Gate:** All M3 acceptance evidence items 1–7 from agent/tasks/M3-001.md. Required tests: TEST-INT-002, TEST-INT-003, TEST-INT-006, TEST-INT-007, TEST-FAULT-001, TEST-FAULT-005, TEST-E2E-002, TEST-E2E-003, TEST-E2E-005. Independent Reviewer PASS required for item 8.
 
 ## Files expected to change
 
-- **Build/dependencies:** CMakeLists.txt (new targets for identity, pairing, protocol, transport, session, send, receive, CLI commands), vcpkg.json (no new dependencies needed — OpenSSL 3.6.0 already pinned), third_party/NOTICE.md if any notice update needed.
-- **Source (new):** include/spoink/identity/, src/identity/, include/spoink/pairing/, src/pairing/, include/spoink/protocol/, src/protocol/, include/spoink/transport/, src/transport/, include/spoink/session/, src/session/, include/spoink/send/, src/send/, include/spoink/receive/, src/receive/, src/cli/ (init, pair, send, receive, peers commands).
-- **Source (extend):** include/spoink/support/ may gain small TLS/network utility types. include/spoink/offline/offline.h is not modified — M2 consumes M1 interfaces as-is.
-- **Schema:** No migration needed — schema/001_initial.sql already contains trusted_peers (DB-001) and all required tables. M2 uses the existing schema.
-- **Tests:** tests/unit/ (identity, pairing, framing, codec, state machine), tests/integration/ (pair+transfer, connection binding), tests/e2e/ (two-process loopback), tests/fault/ (durable boundaries), tests/fuzz/ (frame parser, CBOR decoder), tests/security/ (MITM, identity, capability, paths, log scan).
-- **Fixtures:** tests/fixtures/ for golden frame bytes, test certificates/keys (clearly marked as test-only).
-- **Documentation:** docs/16_operations/ (CLI examples, pairing runbook), docs/24_consistency_review.md, docs/25_implementation_readiness_review.md, docs/00_governance/00_03_traceability_matrix.md if it exists.
-- **Handoff:** agent/builder/implementation-report.md (M2-001, written by Builder), agent/active-task.md (updated by Owner).
+- **Source (extend):** `include/spoink/offline/offline.h` and `src/offline/offline.cpp` (MetadataStore M3 operations), `include/spoink/protocol/codec.h` and `src/protocol/codec.cpp` (resume messages), `include/spoink/session/state_machine.h` and `src/session/state_machine.cpp` (multi-file, resume, concurrent), `src/cli/main.cpp` (multi-file CLI, resume orchestration).
+- **Source (new, optional):** Builder MAY extract sender/receiver orchestration to `include/spoink/send/sender.h`, `src/send/sender.cpp`, `include/spoink/receive/receiver.h`, `src/receive/receiver.cpp` for maintainability. This is an implementation choice within boundaries.
+- **Build:** `CMakeLists.txt` (new targets if sender/receiver extracted, new test targets).
+- **Schema:** No migration. Builder MAY add indexes within schema 1.
+- **Tests (new):** `tests/unit/` (metadata M3 operations, resume codec, state machine resume/batch), `tests/integration/` (multi-file, dedup, resume, concurrent), `tests/e2e/` (full multi-file, resume, partial failure), `tests/fault/` (resume boundaries, idempotent retry), `tests/fuzz/` (resume message decoders).
+- **Tests (extend):** `tests/fixtures/` (golden resume frames).
+- **Documentation:** `docs/24_consistency_review.md`, `docs/25_implementation_readiness_review.md`.
+- **Handoff:** `agent/builder/implementation-report.md` (M3-001), `agent/active-task.md`.
 
 ## Compatibility, migration, security, and failure considerations
 
 ### Compatibility
-- Protocol major 1 and the frame/parser ceilings defined above become the compatibility contract. A future minor version may add messages or optional fields but must not reinterpret existing required fields or reduce these ceilings.
-- Golden frame fixtures ensure deterministic frame bytes across GCC/Clang and debug/release builds.
-- Schema 1 is unchanged from M1; no migration is required for M2. Future schema changes get version 2+ with tested migration.
+
+- Protocol major 1 and all M2-established frame/parser ceilings remain unchanged. M3 adds no new message types — RESUME_REQUEST (0x27), RESUME_ACCEPT (0x28), RESUME_REJECT (0x29) are already registered in the protocol-major-1 message registry.
+- Schema version 1 is unchanged. No migration, no rollback concerns.
+- kMaxFilesPerSession operational default changes from 1 (M2) to 10000 (M3). The absolute ceiling is unchanged. This is a configuration change, not a protocol change.
+- Golden frame fixtures extended with resume messages.
 
 ### Security
-- Ed25519 device keys: CSPRNG generation, restrictive file permissions, never logged/output.
-- TLS 1.3 only, no fallback. ed25519 signature algorithm only. No 0-RTT.
-- Session capabilities: 32 random bytes, memory-only, constant-time comparison, rotated on new epoch.
-- Pairing SAS: derived from TLS exporter, not transmitted as comparable plaintext.
-- All frame/CBOR parsing is limit-first: validate lengths before allocation.
-- Path validation uses M1's existing normalized-path and containment logic.
-- Private keys, capabilities, and payload content must not appear in logs at any level (TEST-SEC-007).
+
+- Resume requires the SAME pinned peer identity. Peer mismatch → RESUME_REJECT with PEER_MISMATCH. No state leakage to wrong peer.
+- Capability rotation on resume: old capability invalidated, new 32-byte CSPRNG generated. Constant-time comparison.
+- Path reservation prevents cross-session finalization conflicts (defense against confused-deputy with concurrent sessions from the same peer).
+- Resume never trusts sender-reported progress. Receiver reconciles from its own durable state.
+- Multi-file path validation: all paths normalized, contained below destination root, no duplicates, no traversal.
 
 ### Failure
-- M2 does not implement resume (M3). A failed M2 transfer leaves the session in a terminal state (Failed or Cancelled). The receiver's durable state is preserved for diagnostic inspection.
-- Receiver stops ACKing on store/disk failure and reports clearly.
-- No partial final file under any failure mode — guaranteed by VerifiedStagingFile type and atomic finalization.
-- Startup reconciliation (M1) handles crash recovery for blob store and DB.
 
-### What M2 does NOT do
-- No multi-file batch (M3)
-- No delta/dedup selection (M3) — receiver always requests all chunks for the new transfer
-- No resume after disconnect (M3) — session fails
-- No compression (M4) — raw codec only
-- No parallel data connections (M4) — one data connection
+- Sender or receiver crash → startup reconciliation → sessions marked PAUSED → resume available.
+- Completed files in a batch are never rolled back.
+- Partial failure leaves accurate per-file status.
+- Resume budget: attempt_count in session_chunks tracks retries across reconnections. Persistent retry exhaustion → FILE/SESSION_RESULT with error.
+- Connection drop during resume handshake → sender retries resume from scratch (new RESUME_REQUEST).
+- Corrupt/missing chunks after crash → reconciliation quarantines/invalidates → resume re-requests affected chunks.
+
+### What M3 does NOT do
+
+- No compression beyond raw (M4)
+- No parallel data connections (M4) — one data connection per session
 - No adaptive scheduling (M4) — static single-connection pipeline
+- No retention defaults or GC policy changes (M5, TBD-OPS-RETENTION)
 - No telemetry dashboard, benchmark claims, or packaging (M5)
 - No LAN discovery, NAT traversal, relay, or GUI
 
 ## Acceptance and verification required
 
-The Reviewer must independently verify M2 task acceptance against the actual branch diff, tests, docs, and CI. At minimum, these evidence items from agent/tasks/M2-001.md:
+The Reviewer must independently verify M3 task acceptance against the actual branch diff, tests, docs, and CI. At minimum, these evidence items from agent/tasks/M3-001.md:
 
-1. Two isolated processes initialize identity, pair via SAS confirmation, and reconnect using pinned mTLS.
-2. Transfer of empty, small, and large single files succeeds with byte-identical verified output.
-3. Unknown and changed peers fail safely with clear rejection.
-4. Corrupt and malformed frames fail safely without crashing or accepting bad data.
-5. No partial final file exists at the destination after any outcome.
-6. All required tests pass: TEST-SEC-001–007, parser fuzz, TEST-INT-001/004, TEST-E2E-001/002/004 single-file subset.
-7. Protocol-major-1 golden frames are frozen and cross-build verified.
-8. Documentation updated: CLI examples, key policy, absolute parser ceilings, operational pairing runbook.
-9. TBD-SEC-KEY-001 is resolved with evidence (Ed25519, documented in this plan).
-10. M2-required TBD-LIMITS-001 ceilings are resolved with evidence (documented in this plan).
-11. Independent Reviewer returns PASS with CI evidence.
+1. Multi-file and directory transfers complete with all files byte-identical and SHA-256 verified.
+2. Unchanged re-transfer sends zero chunk payload (receiver requests nothing already verified).
+3. Edited re-transfer sends exact missing hashes only (chunks modified/added since last transfer).
+4. Sender kill during transfer → restart → resume completes without retransmitting durably ACKed chunks.
+5. Receiver kill during transfer → restart → resume completes without retransmitting durably ACKed chunks.
+6. Concurrent destination conflict is deterministic (later offer rejected).
+7. Partial batch failure leaves completed files intact; per-file status is accurate.
+
+Required tests: TEST-INT-002, TEST-INT-003, TEST-INT-006, TEST-INT-007, TEST-FAULT-001, TEST-FAULT-005, TEST-E2E-002, TEST-E2E-003, TEST-E2E-005, plus compatibility/migration fixtures.
 
 Additionally verify:
-- M0 and M1 tests remain green (no regression).
+- M0, M1, and M2 tests remain green (no regression).
 - ASan/UBSan clean on all new code.
 - clang-tidy clean on all new code.
-- No new dependency beyond pinned OpenSSL 3.6.0 is required for M2 TLS/identity.
-- Golden frame bytes are deterministic across GCC/Clang and debug/release.
-- Ed25519 key generation and TLS 1.3 mTLS work correctly with OpenSSL 3.6.0.
+- Resume golden frames frozen and cross-build verified.
+- No schema migration (verify schema version still 1).
+- kMaxFilesPerSession widened correctly and negotiated via HELLO.
 
 ## Explicit assumptions
 
-- A1, verified authority: agent/tasks/M2-001.md and the approved docs are authoritative. The external roadmap is only input evidence.
-- A2, OpenSSL Ed25519: OpenSSL 3.6.0 as pinned in vcpkg.json supports Ed25519 key generation, self-signed certificate creation, and TLS 1.3 certificate authentication. If a build issue is discovered with the pinned version, stop and escalate.
-- A3, single connection M2: M2 uses exactly one control connection and one data connection. Connection pooling (>1 data connection) belongs to M3/M4.
-- A4, no resume: M2 transfers fail on disconnect. Resume requires M3 implementation. Session state is preserved for diagnostic purposes but not for automated restart.
-- A5, raw codec only: M2 sends chunks as raw uncompressed bytes. The codec field in CHUNK_PUT is always "raw". Compression negotiation belongs to M4.
-- A6, schema stability: Schema 1 from M1 is sufficient for M2. The trusted_peers, transfer_sessions, and related tables support M2 pairing and transfer state. No schema migration is needed.
-- A7, test isolation: M2 tests use loopback TLS connections on ephemeral ports. No external network access is required. Test certificates and keys are clearly marked as fixtures.
-- A8, filesystem: M2 targets the documented Linux local-filesystem semantics, same as M1. Platform-specific TLS/socket behavior is isolated behind adapters.
+- A1, verified authority: agent/tasks/M3-001.md and the approved docs are authoritative. The external roadmap is only input evidence.
+- A2, schema sufficiency: Schema version 1 as delivered by M1 supports all M3 requirements. If the Builder discovers a structural limitation, stop and present evidence with options, marked HUMAN_DECISION_REQUIRED.
+- A3, one data connection: M3 uses exactly one control connection and one data connection per session, same as M2. Connection pooling (>1 data connection) belongs to M4.
+- A4, raw codec only: M3 sends chunks as raw uncompressed bytes, same as M2. Compression negotiation belongs to M4.
+- A5, resume within retention: Resume is available while the session remains in PAUSED state within retention policy. Expired sessions are not resumable. Retention defaults are TBD-OPS-RETENTION (M5).
+- A6, single-process receiver: M3 assumes a single receiver process (single-instance lock via StateRootLock). Multi-process receivers are not in scope.
+- A7, test isolation: M3 tests use loopback TLS connections on ephemeral ports. No external network access is required.
+- A8, filesystem: M3 targets the documented Linux local-filesystem semantics, same as M1/M2.
 
 ## Instructions and boundaries for the Builder
 
-Implement the 8 slices in order, with focused verification and reviewable checkpoints. Select routine library APIs, private class layout, test harness form, and implementation choices within these boundaries:
+Implement the 7 slices in order, with focused verification and reviewable checkpoints. Select routine library APIs, private class layout, test harness form, and implementation choices within these boundaries:
 
-1. **Ed25519 only.** Use OpenSSL 3.6.0 EVP_PKEY_ED25519 for key generation and TLS certificate authentication. Do not implement or accept any other key type.
+1. **No schema migration.** Schema version 1 is sufficient. You MAY add indexes within schema 1 for query performance. If you discover the schema is insufficient, stop and escalate with evidence.
 
-2. **Absolute ceilings are compiled constants.** The frame/parser/session ceilings in the TBD-LIMITS-001 table above are compiled constants (constexpr or equivalent). Operational defaults may be configurable but must not exceed these ceilings. Negotiation clamps to ceilings.
+2. **Reuse M1/M2 interfaces.** Selection (IC-002), chunking (IC-003), manifest (IC-004), store (IC-008), metadata (IC-009), reconstruction (IC-011), identity (IC-001), pairing (API-001), framing (IC-006), transport (ARCH-06) are consumed through their existing interfaces. Extend MetadataStore; do not fork or duplicate.
 
-3. **Protocol state machine is pure.** IC-007 must be testable without sockets or filesystems. Use effects/commands for I/O. Deterministic for the same ordered inputs.
+3. **Protocol state machine remains pure.** IC-007 must remain testable without sockets or filesystems. Resume transitions follow the same effect/command pattern as M2. Add new inputs and effects as specified.
 
-4. **Reuse M1 interfaces.** Selection (IC-002), chunking (IC-003), manifest (IC-004), store (IC-008), metadata (IC-009), and reconstruction (IC-011) are consumed through their existing M1 interfaces. Do not fork or duplicate M1 code.
+4. **Resume never trusts sender.** The receiver is authoritative. Resume loads receiver durable state, reconciles from chunk_catalog and session_chunks, and computes the missing set independently. No sender-reported progress is trusted.
 
-5. **TLS 1.3 only. No fallback.** Configure OpenSSL to accept only TLS 1.3. Disable 0-RTT. Restrict signature algorithms to ed25519. Disable TLS compression.
+5. **Capability rotation is mandatory on resume.** Generate a new 32-byte CSPRNG session_capability on every RESUME_ACCEPT. The old capability is invalidated. Constant-time comparison.
 
-6. **One session, one data connection.** M2 enforces max_files=1, max_data_connections=1. Do not implement multi-file or multi-connection scheduling. Leave those paths for M3/M4.
+6. **Path reservation within accept_manifest transaction.** Path conflict checks and file acceptance happen in the same SQLite transaction as session/file/reference insertion. No TOCTOU gap.
 
-7. **No resume.** M2 transfers that lose connection fail. Preserve session state for diagnostics but do not implement RESUME_REQUEST/ACCEPT/REJECT handling.
+7. **kMaxFilesPerSession raised to negotiated limit.** Remove M2's runtime enforcement of 1. The negotiated limit (up to absolute ceiling 10000) applies. Validate in SESSION_OFFER handling.
 
-8. **Fuzz everything that parses untrusted input.** Frame prefix, CBOR headers, and manifest CBOR all require fuzz targets with sanitizers. Crashes become permanent regression corpus entries.
+8. **Partial results are the correct behavior.** Completed files are never rolled back. Per-file FILE_RESULT is mandatory. SESSION_RESULT accurately reflects per-state file counts.
 
-9. **Golden frames before M2 closure.** Freeze representative protocol-major-1 frames and verify them across GCC/Clang and debug/release before claiming M2 complete.
+9. **Raw codec only.** The codec field in CHUNK_PUT is always "raw" in M3. Do not implement compression negotiation or encode/decode.
 
-10. **Preserve M0/M1 audit history.** Do not alter agent/task.md, agent/tasks/M1-001.md, agent/builder/implementation-report.md (M1 content), or agent/reviewer/review.md (M1 content). Write the M2-001 Builder report in agent/builder/implementation-report.md by replacing the M1 content or adding an M2 section as appropriate.
+10. **One data connection.** M3 uses exactly one data connection per session. Do not implement connection pooling or multi-connection scheduling.
 
-11. **Escalate conflicts.** If you discover a conflict between this plan and an accepted ADR, product requirement, or wire contract that cannot be resolved within the specified boundaries, stop and present the evidence to the Owner with exact options and trade-offs, marked HUMAN_DECISION_REQUIRED.
+11. **Fuzz all new parsers.** Resume message decoders require fuzz targets with sanitizers. Extend existing fuzz corpus.
+
+12. **Golden resume frames.** Freeze representative RESUME_REQUEST, RESUME_ACCEPT, RESUME_REJECT frames and verify cross-build.
+
+13. **Preserve M0/M1/M2 audit history.** Do not alter agent/task.md, agent/tasks/M1-001.md, agent/tasks/M2-001.md, agent/builder/implementation-report.md (M2 content), or agent/reviewer/review.md (M2 content). Write the M3-001 Builder report in agent/builder/implementation-report.md by replacing the M2 content.
+
+14. **Escalate conflicts.** If you discover a conflict between this plan and an accepted ADR, product requirement, or wire contract, stop and present evidence to the Owner with exact options and trade-offs, marked HUMAN_DECISION_REQUIRED.

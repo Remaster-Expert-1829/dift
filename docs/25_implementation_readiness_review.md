@@ -46,7 +46,8 @@ Highest current risks are pairing correctness (`RISK-002`), filesystem/database 
 
 - **M0:** None. `TBD-ENG-DEP-001` is resolved by the repository-controlled vcpkg baseline `74e6536215718009aae747d86d84b78376bf9e09`, Catch2 `3.11.0#0`, toolchain records, notices, bootstrap, and CI in the M0 build foundation.
 - **M1 core:** None; CDC must be parameterized. `rabin-v1` cannot be declared frozen until EXP-CDC-001.
-- **M2 secure protocol freeze:** `TBD-SEC-KEY-001` resolved (Ed25519, 2026-11-13). `TBD-LIMITS-001` M2-required subset resolved (frame/parser/session/timeout ceilings, 2026-11-13). M2 implementation may proceed. M3+ in-flight/scheduler/retry ceilings remain open within `TBD-LIMITS-001`.
+- **M2 secure protocol freeze:** `TBD-SEC-KEY-001` resolved (Ed25519, 2026-11-13). `TBD-LIMITS-001` M2-required subset resolved (frame/parser/session/timeout ceilings, 2026-11-13). M2 implementation complete (PR #5 merged c21ee48, Reviewer APPROVED iteration 3).
+- **M3 multi-file/delta/resume:** No new TBD blocks M3. Schema version 1 is sufficient (no migration required, confirmed 2026-12-17 in M3-001 Architect plan). kMaxFilesPerSession operational default widened from 1 to 10000. M3+ in-flight/scheduler/retry ceilings remain open within `TBD-LIMITS-001`. See `agent/architecture/current-plan.md`.
 - **M4 default adaptive/auto behavior:** blocked until the related experiments complete; static/raw modes can be implemented earlier.
 - **Public v1 release:** blocked until every condition above, release gate, consistency review, and independent Reviewer PASS are complete.
 
