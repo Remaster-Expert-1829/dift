@@ -58,6 +58,9 @@ std::vector<Effect> SessionStateMachine::process(Input input) {
         if constexpr (std::is_same_v<T, ChunkStoreFailed>) return handle_chunk_store_failed(in);
         if constexpr (std::is_same_v<T, SendFileResult>) return handle_send_file_result(in);
         if constexpr (std::is_same_v<T, SendSessionResult>) return handle_send_session_result(in);
+        if constexpr (std::is_same_v<T, StartResume>) return handle_start_resume(in);
+        if constexpr (std::is_same_v<T, LocalResumeAccept>) return handle_local_resume_accept(in);
+        if constexpr (std::is_same_v<T, LocalResumeReject>) return handle_local_resume_reject(in);
         return {};
       },
       std::move(input));
@@ -150,6 +153,21 @@ std::vector<Effect> SessionStateMachine::handle_msg(const MsgIn& msg) {
       if (!r.has_value()) return protocol_error("m2.sm.bad_cancel");
       return handle_cancel(*r.value_if());
     }
+    case MT::kResumeRequest: {
+      auto r = protocol::decode_resume_request(msg.header);
+      if (!r.has_value()) return protocol_error("m3.sm.bad_resume_request");
+      return handle_resume_request(*r.value_if());
+    }
+    case MT::kResumeAccept: {
+      auto r = protocol::decode_resume_accept(msg.header);
+      if (!r.has_value()) return protocol_error("m3.sm.bad_resume_accept");
+      return handle_resume_accept(*r.value_if());
+    }
+    case MT::kResumeReject: {
+      auto r = protocol::decode_resume_reject(msg.header);
+      if (!r.has_value()) return protocol_error("m3.sm.bad_resume_reject");
+      return handle_resume_reject(*r.value_if());
+    }
     default:
       return protocol_error("m2.sm.unknown_msg_type");
   }
@@ -199,9 +217,6 @@ std::vector<Effect> SessionStateMachine::handle_start_sender(const StartSender& 
 std::vector<Effect> SessionStateMachine::handle_session_offer(const protocol::SessionOfferMsg& msg) {
   if (state_ != State::kReady || role_ != Role::kReceiver) {
     return protocol_error("m2.sm.offer_order");
-  }
-  if (msg.file_count != 1) {
-    return protocol_error("m2.sm.multi_file_unsupported");
   }
   pending_offer_ = msg;
   state_ = State::kOfferPending;
@@ -504,6 +519,58 @@ EffSendFrame SessionStateMachine::make_send(protocol::Channel ch, protocol::Mess
   pfx.payload_length = static_cast<std::uint64_t>(payload.size());
   pfx.request_id = next_request_id_++;
   return EffSendFrame{pfx, std::move(header), std::move(payload)};
+}
+
+// ── M3 resume handlers ────────────────────────────────────────────────────────
+
+std::vector<Effect> SessionStateMachine::handle_start_resume(const StartResume& cmd) {
+  if (state_ != State::kReady || role_ != Role::kSender)
+    return protocol_error("m3.sm.start_resume_order");
+  state_ = State::kResumePending;
+  return {make_send(protocol::Channel::kControl, protocol::MessageType::kResumeRequest,
+                    protocol::encode_resume_request(cmd.request))};
+}
+
+std::vector<Effect> SessionStateMachine::handle_resume_request(const protocol::ResumeRequestMsg& msg) {
+  if (state_ != State::kReady || role_ != Role::kReceiver)
+    return protocol_error("m3.sm.resume_request_order");
+  pending_resume_request_ = msg;
+  state_ = State::kResumePending;
+  return {EffResumeReceived{msg}};
+}
+
+std::vector<Effect> SessionStateMachine::handle_local_resume_accept(const LocalResumeAccept& cmd) {
+  if (state_ != State::kResumePending || role_ != Role::kReceiver)
+    return protocol_error("m3.sm.local_resume_accept_order");
+  pending_resume_request_.reset();
+  state_ = State::kTransferring;
+  transfer_id_ = cmd.accept.transfer_id;
+  return {make_send(protocol::Channel::kControl, protocol::MessageType::kResumeAccept,
+                    protocol::encode_resume_accept(cmd.accept))};
+}
+
+std::vector<Effect> SessionStateMachine::handle_local_resume_reject(const LocalResumeReject& cmd) {
+  if (state_ != State::kResumePending || role_ != Role::kReceiver)
+    return protocol_error("m3.sm.local_resume_reject_order");
+  pending_resume_request_.reset();
+  state_ = State::kReady;
+  return {make_send(protocol::Channel::kControl, protocol::MessageType::kResumeReject,
+                    protocol::encode_resume_reject(cmd.reject))};
+}
+
+std::vector<Effect> SessionStateMachine::handle_resume_accept(const protocol::ResumeAcceptMsg& msg) {
+  if (state_ != State::kResumePending || role_ != Role::kSender)
+    return protocol_error("m3.sm.resume_accept_order");
+  transfer_id_ = msg.transfer_id;
+  state_ = State::kTransferring;
+  return {EffResumeAccepted{msg}};
+}
+
+std::vector<Effect> SessionStateMachine::handle_resume_reject(const protocol::ResumeRejectMsg& msg) {
+  if (state_ != State::kResumePending || role_ != Role::kSender)
+    return protocol_error("m3.sm.resume_reject_order");
+  state_ = State::kError;
+  return {EffResumeRejected{msg}, EffCloseConn{msg.reason}};
 }
 
 }  // namespace spoink::session

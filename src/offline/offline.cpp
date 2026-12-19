@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <sqlite3.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -1090,6 +1091,433 @@ support::Result<bool> MetadataStore::is_dirty() const {
   return support::Result<bool>::success(dirty);
 }
 
+// ─── M3 session lifecycle ─────────────────────────────────────────────────────
+
+namespace {
+
+}  // namespace
+
+support::Result<void> MetadataStore::accept_manifest(const AcceptManifestParams& params, std::uint64_t now_ms) {
+  if (database_ == nullptr) return support::Result<void>::failure(make_invalid("m3.store.closed"));
+
+  // All inserts in one atomic transaction.
+  if (sqlite3_exec(database_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK)
+    return support::Result<void>::failure(make_resource("m3.store.begin"));
+
+  auto rollback = [this]() { sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr); };
+
+  const auto& tid = params.transfer_id;
+
+  // Insert transfer_session.
+  {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "INSERT INTO transfer_sessions"
+        "(transfer_id,peer_id,local_role,protocol_major,protocol_minor,manifest_schema,"
+        "manifest_digest,manifest_cbor,destination_root,overwrite_allowed,state,created_at_ms,updated_at_ms)"
+        "VALUES(?1,?2,'RECEIVER',?3,?4,?5,?6,?7,?8,?9,'Active',?10,?10)";
+    if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+      rollback();
+      return support::Result<void>::failure(make_resource("m3.store.prepare_session"));
+    }
+    const auto ts_ms = static_cast<sqlite3_int64>(now_ms);
+    sqlite3_bind_blob(stmt, 1, tid.data(), 16, SQLITE_TRANSIENT);
+    sqlite3_bind_blob(stmt, 2, params.peer_id.data(), 32, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(params.protocol_major));
+    sqlite3_bind_int64(stmt, 4, static_cast<sqlite3_int64>(params.protocol_minor));
+    sqlite3_bind_int64(stmt, 5, static_cast<sqlite3_int64>(params.manifest_schema));
+    sqlite3_bind_blob(stmt, 6, params.manifest_digest.data(), 32, SQLITE_TRANSIENT);
+    sqlite3_bind_blob(stmt, 7, params.manifest_cbor.data(), static_cast<int>(params.manifest_cbor.size()),
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 8, params.destination_root.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 9, params.overwrite_allowed ? 1 : 0);
+    sqlite3_bind_int64(stmt, 10, ts_ms);
+    const int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) {
+      rollback();
+      return support::Result<void>::failure(make_resource("m3.store.insert_session"));
+    }
+  }
+
+  // Insert transfer_files and file_chunk_refs for each file.
+  for (const auto& decision : params.file_decisions) {
+    const bool accepted = decision.accepted;
+    const auto fid = decision.file_id;
+
+    if (fid >= params.manifest.files.size()) {
+      rollback();
+      return support::Result<void>::failure(make_invalid("m3.store.bad_file_id"));
+    }
+    const auto& mf = params.manifest.files[fid];
+
+    {
+      sqlite3_stmt* stmt = nullptr;
+      const char* sql =
+          "INSERT INTO transfer_files(transfer_id,file_id,relative_path,logical_size,file_sha256,"
+          "accepted,state) VALUES(?1,?2,?3,?4,?5,?6,?7)";
+      if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        rollback();
+        return support::Result<void>::failure(make_resource("m3.store.prepare_file"));
+      }
+      const std::string file_state = accepted ? "Pending" : "Rejected";
+      const auto& fdigest = mf.digest.bytes();
+      sqlite3_bind_blob(stmt, 1, tid.data(), 16, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(fid));
+      sqlite3_bind_text(stmt, 3, mf.path.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(stmt, 4, static_cast<sqlite3_int64>(mf.size));
+      sqlite3_bind_blob(stmt, 5, fdigest.data(), 32, SQLITE_TRANSIENT);
+      sqlite3_bind_int(stmt, 6, accepted ? 1 : 0);
+      sqlite3_bind_text(stmt, 7, file_state.c_str(), -1, SQLITE_TRANSIENT);
+      const int rc = sqlite3_step(stmt);
+      sqlite3_finalize(stmt);
+      if (rc != SQLITE_DONE) {
+        rollback();
+        return support::Result<void>::failure(make_resource("m3.store.insert_file"));
+      }
+    }
+
+    if (!accepted) continue;
+
+    // Insert file_chunk_refs.
+    for (std::uint32_t ord = 0; ord < static_cast<std::uint32_t>(mf.chunks.size()); ++ord) {
+      const auto& chunk = mf.chunks[ord];
+      const auto& cdigest = chunk.digest.bytes();
+
+      // Ensure chunk_catalog has a placeholder entry.
+      {
+        sqlite3_stmt* stmt = nullptr;
+        const char* sql =
+            "INSERT OR IGNORE INTO chunk_catalog(chunk_hash,plaintext_length,state,created_at_ms)"
+            "VALUES(?1,?2,'MISSING',?3)";
+        if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+          rollback();
+          return support::Result<void>::failure(make_resource("m3.store.prepare_catalog"));
+        }
+        sqlite3_bind_blob(stmt, 1, cdigest.data(), 32, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(chunk.bytes.size()));
+        sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(now_ms));
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+      }
+
+      {
+        sqlite3_stmt* stmt = nullptr;
+        const char* sql =
+            "INSERT OR IGNORE INTO file_chunk_refs"
+            "(transfer_id,file_id,ordinal,chunk_hash,file_offset,chunk_length)"
+            "VALUES(?1,?2,?3,?4,?5,?6)";
+        if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+          rollback();
+          return support::Result<void>::failure(make_resource("m3.store.prepare_ref"));
+        }
+        sqlite3_bind_blob(stmt, 1, tid.data(), 16, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(fid));
+        sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(ord));
+        sqlite3_bind_blob(stmt, 4, cdigest.data(), 32, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 5, static_cast<sqlite3_int64>(chunk.offset));
+        sqlite3_bind_int64(stmt, 6, static_cast<sqlite3_int64>(chunk.bytes.size()));
+        const int rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        if (rc != SQLITE_DONE) {
+          rollback();
+          return support::Result<void>::failure(make_resource("m3.store.insert_ref"));
+        }
+      }
+    }
+  }
+
+  // Populate session_chunks: one row per unique chunk hash across accepted files.
+  // State = VERIFIED if chunk_catalog already VERIFIED, else NEEDED.
+  {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "INSERT OR IGNORE INTO session_chunks(transfer_id,chunk_hash,state,attempt_count)"
+        "SELECT ?1,fc.chunk_hash,"
+        "CASE WHEN c.state='VERIFIED' THEN 'VERIFIED' ELSE 'NEEDED' END,0"
+        "FROM file_chunk_refs fc"
+        "JOIN transfer_files tf ON tf.transfer_id=fc.transfer_id AND tf.file_id=fc.file_id"
+        "JOIN chunk_catalog c ON c.chunk_hash=fc.chunk_hash"
+        "WHERE fc.transfer_id=?1 AND tf.accepted=1"
+        "GROUP BY fc.chunk_hash";
+    if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+      rollback();
+      return support::Result<void>::failure(make_resource("m3.store.prepare_sc"));
+    }
+    sqlite3_bind_blob(stmt, 1, tid.data(), 16, SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) {
+      rollback();
+      return support::Result<void>::failure(make_resource("m3.store.insert_sc"));
+    }
+  }
+
+  if (sqlite3_exec(database_, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    rollback();
+    return support::Result<void>::failure(make_resource("m3.store.commit"));
+  }
+  return support::Result<void>::success();
+}
+
+support::Result<ResumeState> MetadataStore::load_resume_state(const std::array<std::byte, 32>& peer_id,
+                                                              const std::array<std::byte, 16>& transfer_id,
+                                                              const std::array<std::byte, 32>& manifest_digest) {
+  if (database_ == nullptr) return support::Result<ResumeState>::failure(make_invalid("m3.store.closed"));
+
+  // Verify session exists, peer matches, manifest matches, state = PAUSED.
+  {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT 1 FROM transfer_sessions"
+        " WHERE transfer_id=?1 AND peer_id=?2 AND manifest_digest=?3 AND state='Paused'";
+    if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+      return support::Result<ResumeState>::failure(make_resource("m3.store.query_session"));
+    sqlite3_bind_blob(stmt, 1, transfer_id.data(), 16, SQLITE_TRANSIENT);
+    sqlite3_bind_blob(stmt, 2, peer_id.data(), 32, SQLITE_TRANSIENT);
+    sqlite3_bind_blob(stmt, 3, manifest_digest.data(), 32, SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_ROW) return support::Result<ResumeState>::failure(make_invalid("m3.store.session_not_found"));
+  }
+
+  // Reconcile session_chunks in a write transaction.
+  if (sqlite3_exec(database_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK)
+    return support::Result<ResumeState>::failure(make_resource("m3.store.begin"));
+
+  auto rollback = [this]() { sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr); };
+
+  // IN_FLIGHT → check catalog → VERIFIED or NEEDED.
+  {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "UPDATE session_chunks SET state="
+        "CASE WHEN EXISTS(SELECT 1 FROM chunk_catalog c WHERE c.chunk_hash=session_chunks.chunk_hash AND c.state='VERIFIED')"
+        " THEN 'VERIFIED' ELSE 'NEEDED' END"
+        " WHERE transfer_id=?1 AND state='IN_FLIGHT'";
+    if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+      rollback();
+      return support::Result<ResumeState>::failure(make_resource("m3.store.reconcile_inflight"));
+    }
+    sqlite3_bind_blob(stmt, 1, transfer_id.data(), 16, SQLITE_TRANSIENT);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+  }
+
+  // FAILED → NEEDED (attempt_count preserved for budget enforcement).
+  {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "UPDATE session_chunks SET state='NEEDED' WHERE transfer_id=?1 AND state='FAILED'";
+    if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+      rollback();
+      return support::Result<ResumeState>::failure(make_resource("m3.store.reconcile_failed"));
+    }
+    sqlite3_bind_blob(stmt, 1, transfer_id.data(), 16, SQLITE_TRANSIENT);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+  }
+
+  if (sqlite3_exec(database_, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    rollback();
+    return support::Result<ResumeState>::failure(make_resource("m3.store.commit_reconcile"));
+  }
+
+  ResumeState state;
+
+  // Collect missing hashes.
+  {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "SELECT chunk_hash FROM session_chunks WHERE transfer_id=?1 AND state='NEEDED'";
+    if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+      return support::Result<ResumeState>::failure(make_resource("m3.store.query_missing"));
+    sqlite3_bind_blob(stmt, 1, transfer_id.data(), 16, SQLITE_TRANSIENT);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+      const void* blob = sqlite3_column_blob(stmt, 0);
+      const int len = sqlite3_column_bytes(stmt, 0);
+      if (blob != nullptr && len == 32) {
+        std::array<std::byte, 32> hash{};
+        std::memcpy(hash.data(), blob, 32);
+        state.missing_hashes.push_back(hash);
+      }
+    }
+    sqlite3_finalize(stmt);
+  }
+
+  // Collect per-file states.
+  {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "SELECT file_id,state FROM transfer_files WHERE transfer_id=?1 ORDER BY file_id";
+    if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+      return support::Result<ResumeState>::failure(make_resource("m3.store.query_files"));
+    sqlite3_bind_blob(stmt, 1, transfer_id.data(), 16, SQLITE_TRANSIENT);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+      FileResumeState frs;
+      frs.file_id = static_cast<std::uint32_t>(sqlite3_column_int(stmt, 0));
+      const char* st = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+      frs.state = (st != nullptr) ? std::string(st) : "Unknown";
+      state.file_states.push_back(std::move(frs));
+    }
+    sqlite3_finalize(stmt);
+  }
+
+  return support::Result<ResumeState>::success(std::move(state));
+}
+
+support::Result<std::vector<std::string>> MetadataStore::query_path_conflicts(
+    const std::string& destination_root, const std::vector<std::string>& candidate_paths,
+    const std::optional<std::array<std::byte, 16>>& exclude_transfer_id) {
+  if (database_ == nullptr)
+    return support::Result<std::vector<std::string>>::failure(make_invalid("m3.store.closed"));
+
+  std::vector<std::string> conflicts;
+  // Terminal states: Completed, Failed, Cancelled, Rejected.
+  const char* sql =
+      "SELECT tf.relative_path FROM transfer_files tf"
+      " JOIN transfer_sessions ts ON ts.transfer_id=tf.transfer_id"
+      " WHERE ts.destination_root=?1"
+      " AND tf.state NOT IN ('Completed','Failed','Cancelled','Rejected')"
+      " AND (?2 IS NULL OR tf.transfer_id != ?2)";
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    return support::Result<std::vector<std::string>>::failure(make_resource("m3.store.query_conflicts"));
+  sqlite3_bind_text(stmt, 1, destination_root.c_str(), -1, SQLITE_TRANSIENT);
+  if (exclude_transfer_id.has_value()) {
+    sqlite3_bind_blob(stmt, 2, exclude_transfer_id->data(), 16, SQLITE_TRANSIENT);
+  } else {
+    sqlite3_bind_null(stmt, 2);
+  }
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    const char* path = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+    if (path != nullptr) {
+      std::string active_path(path);
+      for (const auto& cand : candidate_paths) {
+        if (cand == active_path) {
+          conflicts.push_back(cand);
+          break;
+        }
+      }
+    }
+  }
+  sqlite3_finalize(stmt);
+  return support::Result<std::vector<std::string>>::success(std::move(conflicts));
+}
+
+support::Result<std::uint32_t> MetadataStore::count_active_sessions() {
+  if (database_ == nullptr) return support::Result<std::uint32_t>::failure(make_invalid("m3.store.closed"));
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "SELECT COUNT(*) FROM transfer_sessions"
+      " WHERE local_role='RECEIVER'"
+      " AND state NOT IN ('Completed','Failed','Cancelled')";
+  if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    return support::Result<std::uint32_t>::failure(make_resource("m3.store.count_active"));
+  std::uint32_t count = 0;
+  if (sqlite3_step(stmt) == SQLITE_ROW)
+    count = static_cast<std::uint32_t>(sqlite3_column_int(stmt, 0));
+  sqlite3_finalize(stmt);
+  return support::Result<std::uint32_t>::success(count);
+}
+
+support::Result<void> MetadataStore::transition_session(const std::array<std::byte, 16>& transfer_id,
+                                                        const std::string& expected_state,
+                                                        const std::string& new_state, const std::string& reason,
+                                                        std::uint64_t now_ms) {
+  if (database_ == nullptr) return support::Result<void>::failure(make_invalid("m3.store.closed"));
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "UPDATE transfer_sessions SET state=?3,updated_at_ms=?4,terminal_error_code=?5"
+      " WHERE transfer_id=?1 AND state=?2";
+  if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    return support::Result<void>::failure(make_resource("m3.store.transition_prepare"));
+  sqlite3_bind_blob(stmt, 1, transfer_id.data(), 16, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, expected_state.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 3, new_state.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 4, static_cast<sqlite3_int64>(now_ms));
+  if (reason.empty()) {
+    sqlite3_bind_null(stmt, 5);
+  } else {
+    sqlite3_bind_text(stmt, 5, reason.c_str(), -1, SQLITE_TRANSIENT);
+  }
+  const int rc = sqlite3_step(stmt);
+  const int changes = sqlite3_changes(database_);
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_DONE) return support::Result<void>::failure(make_resource("m3.store.transition"));
+  return changes > 0 ? support::Result<void>::success()
+                     : support::Result<void>::failure(make_invalid("m3.store.transition_cas"));
+}
+
+support::Result<void> MetadataStore::mark_file_complete(const std::array<std::byte, 16>& transfer_id,
+                                                        std::uint32_t file_id, const std::string& state,
+                                                        std::uint64_t now_ms) {
+  if (database_ == nullptr) return support::Result<void>::failure(make_invalid("m3.store.closed"));
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "UPDATE transfer_files SET state=?3,completed_at_ms=?4"
+      " WHERE transfer_id=?1 AND file_id=?2";
+  if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    return support::Result<void>::failure(make_resource("m3.store.file_complete_prepare"));
+  sqlite3_bind_blob(stmt, 1, transfer_id.data(), 16, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(file_id));
+  sqlite3_bind_text(stmt, 3, state.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 4, static_cast<sqlite3_int64>(now_ms));
+  const int rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  return rc == SQLITE_DONE ? support::Result<void>::success()
+                           : support::Result<void>::failure(make_resource("m3.store.file_complete"));
+}
+
+support::Result<void> MetadataStore::record_sender_session(const std::array<std::byte, 32>& peer_id,
+                                                           const std::array<std::byte, 16>& transfer_id,
+                                                           const std::array<std::byte, 32>& manifest_digest,
+                                                           const std::vector<std::byte>& manifest_cbor,
+                                                           std::uint64_t now_ms) {
+  if (database_ == nullptr) return support::Result<void>::failure(make_invalid("m3.store.closed"));
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "INSERT OR REPLACE INTO transfer_sessions"
+      "(transfer_id,peer_id,local_role,protocol_major,protocol_minor,manifest_schema,"
+      "manifest_digest,manifest_cbor,destination_root,overwrite_allowed,state,created_at_ms,updated_at_ms)"
+      "VALUES(?1,?2,'SENDER',1,0,1,?3,?4,'',0,'Active',?5,?5)";
+  if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    return support::Result<void>::failure(make_resource("m3.store.sender_session_prepare"));
+  sqlite3_bind_blob(stmt, 1, transfer_id.data(), 16, SQLITE_TRANSIENT);
+  sqlite3_bind_blob(stmt, 2, peer_id.data(), 32, SQLITE_TRANSIENT);
+  sqlite3_bind_blob(stmt, 3, manifest_digest.data(), 32, SQLITE_TRANSIENT);
+  sqlite3_bind_blob(stmt, 4, manifest_cbor.data(), static_cast<int>(manifest_cbor.size()), SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 5, static_cast<sqlite3_int64>(now_ms));
+  const int rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  return rc == SQLITE_DONE ? support::Result<void>::success()
+                           : support::Result<void>::failure(make_resource("m3.store.sender_session"));
+}
+
+support::Result<std::optional<std::array<std::byte, 16>>> MetadataStore::find_paused_sender_session(
+    const std::array<std::byte, 32>& peer_id, const std::array<std::byte, 32>& manifest_digest) {
+  if (database_ == nullptr)
+    return support::Result<std::optional<std::array<std::byte, 16>>>::failure(make_invalid("m3.store.closed"));
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "SELECT transfer_id FROM transfer_sessions"
+      " WHERE peer_id=?1 AND manifest_digest=?2 AND local_role='SENDER' AND state='Paused'"
+      " ORDER BY updated_at_ms DESC LIMIT 1";
+  if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    return support::Result<std::optional<std::array<std::byte, 16>>>::failure(
+        make_resource("m3.store.find_paused"));
+  sqlite3_bind_blob(stmt, 1, peer_id.data(), 32, SQLITE_TRANSIENT);
+  sqlite3_bind_blob(stmt, 2, manifest_digest.data(), 32, SQLITE_TRANSIENT);
+  std::optional<std::array<std::byte, 16>> found;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    const void* blob = sqlite3_column_blob(stmt, 0);
+    if (blob != nullptr && sqlite3_column_bytes(stmt, 0) == 16) {
+      std::array<std::byte, 16> tid{};
+      std::memcpy(tid.data(), blob, 16);
+      found = tid;
+    }
+  }
+  sqlite3_finalize(stmt);
+  return support::Result<std::optional<std::array<std::byte, 16>>>::success(std::move(found));
+}
+
 // ─── Blob store ──────────────────────────────────────────────────────────────
 
 support::Result<void> install_verified_chunk(const std::filesystem::path& store_root, const Chunk& chunk) {
@@ -1300,6 +1728,31 @@ support::Result<ReconciliationReport> reconcile_blob_store(const std::filesystem
   }
   return error ? support::Result<ReconciliationReport>::failure(make_resource("m1.reconcile.scan"))
                : support::Result<ReconciliationReport>::success(report);
+}
+
+support::Result<void> MetadataStore::reconcile_active_sessions(std::uint64_t now_ms) {
+  if (database_ == nullptr) return support::Result<void>::failure(make_invalid("m3.store.closed"));
+
+  const auto ts = static_cast<sqlite3_int64>(now_ms);
+  // Reset IN_FLIGHT session_chunks back to NEEDED first (do before state change to avoid foreign-key issues).
+  {
+    const char* sql = "UPDATE session_chunks SET state='NEEDED'"
+                      " WHERE state='IN_FLIGHT'"
+                      " AND transfer_id IN (SELECT transfer_id FROM transfer_sessions WHERE state='Active')";
+    if (sqlite3_exec(database_, sql, nullptr, nullptr, nullptr) != SQLITE_OK)
+      return support::Result<void>::failure(make_resource("m3.store.reconcile_sc"));
+  }
+  // Transition Active sessions to Paused.
+  {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "UPDATE transfer_sessions SET state='Paused',updated_at_ms=?1 WHERE state='Active'";
+    if (sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+      return support::Result<void>::failure(make_resource("m3.store.reconcile_sess"));
+    sqlite3_bind_int64(stmt, 1, ts);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+  }
+  return support::Result<void>::success();
 }
 
 }  // namespace spoink::offline

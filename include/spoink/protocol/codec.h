@@ -216,6 +216,28 @@ struct CancelMsg {
   std::string reason;
 };
 
+// ── Resume message structs (M3) ───────────────────────────────────────────────
+
+struct ResumeRequestMsg {
+  std::array<std::byte, 16> transfer_id{};
+  std::array<std::byte, 32> manifest_digest{};
+  std::array<std::byte, 32> sender_peer_id{};
+};
+
+struct ResumeAcceptMsg {
+  std::array<std::byte, 16> transfer_id{};
+  std::array<std::byte, 32> session_capability{};
+  std::vector<std::uint32_t> accepted_file_states;
+  std::uint32_t plan_part{0};
+  bool plan_final{true};
+  std::vector<std::array<std::byte, 32>> missing_chunk_hashes;
+};
+
+struct ResumeRejectMsg {
+  std::array<std::byte, 16> transfer_id{};
+  std::string reason;
+};
+
 // ── Encode/decode functions ──────────────────────────────────────────────────
 
 [[nodiscard]] std::vector<std::byte> encode_pair_hello(const PairHelloMsg& msg);
@@ -263,5 +285,15 @@ struct CancelMsg {
 [[nodiscard]] support::Result<FileResultMsg> decode_file_result(const std::vector<std::byte>& data);
 [[nodiscard]] support::Result<SessionResultMsg> decode_session_result(const std::vector<std::byte>& data);
 [[nodiscard]] support::Result<CancelMsg> decode_cancel(const std::vector<std::byte>& data);
+
+// ── Resume encode/decode (M3) ─────────────────────────────────────────────────
+
+[[nodiscard]] std::vector<std::byte> encode_resume_request(const ResumeRequestMsg& msg);
+[[nodiscard]] std::vector<std::byte> encode_resume_accept(const ResumeAcceptMsg& msg);
+[[nodiscard]] std::vector<std::byte> encode_resume_reject(const ResumeRejectMsg& msg);
+
+[[nodiscard]] support::Result<ResumeRequestMsg> decode_resume_request(const std::vector<std::byte>& data);
+[[nodiscard]] support::Result<ResumeAcceptMsg> decode_resume_accept(const std::vector<std::byte>& data);
+[[nodiscard]] support::Result<ResumeRejectMsg> decode_resume_reject(const std::vector<std::byte>& data);
 
 }  // namespace spoink::protocol

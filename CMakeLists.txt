@@ -134,6 +134,7 @@ if(BUILD_TESTING)
     tests/unit/offline_test.cpp
     tests/unit/offline_property_test.cpp
     tests/unit/offline_fault_test.cpp
+    tests/unit/metadata_m3_test.cpp
   )
   target_link_libraries(spoink_offline_tests PRIVATE spoink::offline Catch2::Catch2WithMain)
   set_target_properties(spoink_offline_tests PROPERTIES CXX_EXTENSIONS OFF)
@@ -149,6 +150,8 @@ if(BUILD_TESTING)
     tests/unit/framing_test.cpp
     tests/unit/codec_test.cpp
     tests/unit/state_machine_test.cpp
+    tests/unit/resume_codec_test.cpp
+    tests/unit/state_machine_m3_test.cpp
   )
   target_link_libraries(spoink_m2_unit_tests PRIVATE
     spoink::identity spoink::protocol spoink::session Catch2::Catch2WithMain)

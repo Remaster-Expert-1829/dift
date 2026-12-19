@@ -3,6 +3,7 @@
 #include <sqlite3.h>
 #include <unistd.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -11,7 +12,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -160,7 +163,8 @@ bool do_hello_handshake(spoink::session::SessionStateMachine& sm, spoink::transp
 // ── Sender session ────────────────────────────────────────────────────────────
 
 int run_sender_session(spoink::transport::TlsConnection& conn, const spoink::identity::DeviceIdentity& identity,
-                       const std::filesystem::path& srk, const spoink::offline::CanonicalManifest& manifest) {
+                       const std::filesystem::path& srk, const spoink::offline::CanonicalManifest& manifest,
+                       spoink::offline::MetadataStore& meta) {
   const std::uint64_t nonce = now_ms();
   spoink::session::SessionStateMachine sm(spoink::session::Role::kSender, identity.peer_id(), nonce);
 
@@ -169,35 +173,120 @@ int run_sender_session(spoink::transport::TlsConnection& conn, const spoink::ide
     return 1;
   }
 
-  // Build SessionOfferMsg from manifest
-  spoink::protocol::SessionOfferMsg offer;
-  offer.manifest_digest = manifest.digest.bytes();
-  offer.manifest_schema = 1;
-  offer.chunk_profile_id = "rabin-v1";
-  offer.file_count = static_cast<std::uint32_t>(manifest.files.size());
-  offer.logical_bytes = 0;
-  offer.overwrite_requested = false;
-  for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(manifest.files.size()); ++i) {
-    const auto& f = manifest.files[i];
-    spoink::protocol::FileSummary fs;
-    fs.file_id = i;
-    fs.relative_path = f.path;
-    fs.logical_size = f.size;
-    fs.file_sha256 = f.digest.bytes();
-    offer.files.push_back(std::move(fs));
-    offer.logical_bytes += f.size;
+  // After HELLO: check for a PAUSED sender session for this peer+manifest (M3 resume).
+  bool resuming = false;
+  if (sm.peer_id()) {
+    auto paused_r = meta.find_paused_sender_session(sm.peer_id()->bytes(), manifest.digest.bytes());
+    if (paused_r.has_value() && paused_r.value_if()->has_value()) {
+      spoink::protocol::ResumeRequestMsg req;
+      req.transfer_id = **paused_r.value_if();
+      req.manifest_digest = manifest.digest.bytes();
+      req.sender_peer_id = identity.peer_id().bytes();
+      auto resume_effects = sm.process(spoink::session::StartResume{*sm.peer_id(), req});
+      if (!flush_send_frames(resume_effects, conn)) {
+        std::cerr << "error: failed to send RESUME_REQUEST\n";
+        return 1;
+      }
+      resuming = true;
+    }
   }
 
-  spoink::session::StartSender start_cmd{*sm.peer_id(), std::move(offer), manifest.bytes};
-
-  auto offer_effects = sm.process(std::move(start_cmd));
-  if (!flush_send_frames(offer_effects, conn)) {
-    std::cerr << "error: failed to send SESSION_OFFER\n";
-    return 1;
+  if (!resuming) {
+    // Fresh session: build and send SESSION_OFFER.
+    spoink::protocol::SessionOfferMsg offer;
+    offer.manifest_digest = manifest.digest.bytes();
+    offer.manifest_schema = 1;
+    offer.chunk_profile_id = "rabin-v1";
+    offer.file_count = static_cast<std::uint32_t>(manifest.files.size());
+    offer.logical_bytes = 0;
+    offer.overwrite_requested = false;
+    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(manifest.files.size()); ++i) {
+      const auto& f = manifest.files[i];
+      spoink::protocol::FileSummary fs;
+      fs.file_id = i;
+      fs.relative_path = f.path;
+      fs.logical_size = f.size;
+      fs.file_sha256 = f.digest.bytes();
+      offer.files.push_back(std::move(fs));
+      offer.logical_bytes += f.size;
+    }
+    spoink::session::StartSender start_cmd{*sm.peer_id(), std::move(offer), manifest.bytes};
+    auto offer_effects = sm.process(std::move(start_cmd));
+    if (!flush_send_frames(offer_effects, conn)) {
+      std::cerr << "error: failed to send SESSION_OFFER\n";
+      return 1;
+    }
   }
+
+  // Helper: after a plan is received (from TRANSFER_PLAN or RESUME_ACCEPT), bind and send chunks.
+  auto send_plan_chunks = [&](const spoink::protocol::TransferPlanMsg& plan, std::size_t& total_sent) -> bool {
+    spoink::protocol::DataBindMsg bind_msg;
+    bind_msg.transfer_id = plan.transfer_id;
+    bind_msg.session_capability = plan.session_capability;
+    auto bind_hdr = spoink::protocol::encode_data_bind(bind_msg);
+    spoink::protocol::FramePrefix bind_pfx;
+    bind_pfx.channel = spoink::protocol::Channel::kData;
+    bind_pfx.message_type = spoink::protocol::MessageType::kDataBind;
+    bind_pfx.header_length = static_cast<std::uint32_t>(bind_hdr.size());
+    bind_pfx.payload_length = 0;
+    bind_pfx.request_id = 0;
+    if (!conn.send_frame(bind_pfx, bind_hdr, {}).has_value()) {
+      std::cerr << "error: failed to send DATA_BIND\n";
+      return false;
+    }
+    auto res_r = conn.read_frame();
+    if (!res_r.has_value()) {
+      std::cerr << "error: connection closed waiting for DATA_BIND_RESULT\n";
+      return false;
+    }
+    auto [res_pfx, res_body] = std::move(*res_r.value_if());
+    std::vector<std::byte> res_hdr2;
+    std::vector<std::byte> res_pld2;
+    split_body(res_pfx, res_body, res_hdr2, res_pld2);
+    if (res_pfx.message_type != spoink::protocol::MessageType::kDataBindResult) {
+      std::cerr << "error: expected DATA_BIND_RESULT\n";
+      return false;
+    }
+    auto bind_res_r = spoink::protocol::decode_data_bind_result(res_hdr2);
+    if (!bind_res_r.has_value() || !bind_res_r.value_if()->accepted) {
+      std::cerr << "error: DATA_BIND rejected by receiver\n";
+      return false;
+    }
+    for (const auto& chunk_hash : plan.missing_chunk_hashes) {
+      spoink::support::Sha256Digest digest{chunk_hash};
+      auto data_r = spoink::offline::read_verified_chunk(srk, digest);
+      if (!data_r.has_value()) {
+        std::cerr << "error: missing chunk in store: " << to_hex(chunk_hash) << '\n';
+        return false;
+      }
+      const auto& data = *data_r.value_if();
+      spoink::protocol::ChunkPutMsg put_msg;
+      put_msg.transfer_id = plan.transfer_id;
+      put_msg.chunk_hash = chunk_hash;
+      put_msg.plaintext_length = static_cast<std::uint64_t>(data.size());
+      put_msg.codec = "raw";
+      put_msg.encoded_length = static_cast<std::uint64_t>(data.size());
+      put_msg.attempt = 0;
+      spoink::protocol::FramePrefix put_pfx;
+      put_pfx.channel = spoink::protocol::Channel::kData;
+      put_pfx.message_type = spoink::protocol::MessageType::kChunkPut;
+      auto put_hdr = spoink::protocol::encode_chunk_put(put_msg);
+      put_pfx.header_length = static_cast<std::uint32_t>(put_hdr.size());
+      put_pfx.payload_length = static_cast<std::uint64_t>(data.size());
+      put_pfx.request_id = 0;
+      if (!conn.send_frame(put_pfx, put_hdr, data).has_value()) {
+        std::cerr << "error: failed to send CHUNK_PUT\n";
+        return false;
+      }
+      ++total_sent;
+    }
+    if (total_sent == 0) {
+      std::cerr << "info: receiver already has all chunks\n";
+    }
+    return true;
+  };
 
   // Main sender loop
-  std::optional<spoink::protocol::TransferPlanMsg> plan;
   std::size_t chunks_acked = 0;
   std::size_t total_sent = 0;
   bool done = false;
@@ -222,77 +311,19 @@ int run_sender_session(spoink::transport::TlsConnection& conn, const spoink::ide
           return 1;
         }
       } else if (const auto* eplan = std::get_if<spoink::session::EffPlanReceived>(&eff)) {
-        plan = eplan->plan;
-        // DATA_BIND exchange: echo session_capability back to receiver.
-        {
-          spoink::protocol::DataBindMsg bind_msg;
-          bind_msg.transfer_id = plan->transfer_id;
-          bind_msg.session_capability = plan->session_capability;
-          auto bind_hdr = spoink::protocol::encode_data_bind(bind_msg);
-          spoink::protocol::FramePrefix bind_pfx;
-          bind_pfx.channel = spoink::protocol::Channel::kData;
-          bind_pfx.message_type = spoink::protocol::MessageType::kDataBind;
-          bind_pfx.header_length = static_cast<std::uint32_t>(bind_hdr.size());
-          bind_pfx.payload_length = 0;
-          bind_pfx.request_id = 0;
-          if (!conn.send_frame(bind_pfx, bind_hdr, {}).has_value()) {
-            std::cerr << "error: failed to send DATA_BIND\n";
-            return 1;
-          }
-          auto res_r = conn.read_frame();
-          if (!res_r.has_value()) {
-            std::cerr << "error: connection closed waiting for DATA_BIND_RESULT\n";
-            return 1;
-          }
-          auto [res_pfx, res_body] = std::move(*res_r.value_if());
-          std::vector<std::byte> res_hdr2;
-          std::vector<std::byte> res_pld2;
-          split_body(res_pfx, res_body, res_hdr2, res_pld2);
-          if (res_pfx.message_type != spoink::protocol::MessageType::kDataBindResult) {
-            std::cerr << "error: expected DATA_BIND_RESULT\n";
-            return 1;
-          }
-          auto bind_res_r = spoink::protocol::decode_data_bind_result(res_hdr2);
-          if (!bind_res_r.has_value() || !bind_res_r.value_if()->accepted) {
-            std::cerr << "error: DATA_BIND rejected by receiver\n";
-            return 1;
-          }
-        }
-        // Send all missing chunks immediately
-        for (const auto& chunk_hash : plan->missing_chunk_hashes) {
-          spoink::support::Sha256Digest digest{chunk_hash};
-          auto data_r = spoink::offline::read_verified_chunk(srk, digest);
-          if (!data_r.has_value()) {
-            std::cerr << "error: missing chunk in store: " << to_hex(chunk_hash) << '\n';
-            return 1;
-          }
-          const auto& data = *data_r.value_if();
-
-          spoink::protocol::ChunkPutMsg put_msg;
-          put_msg.transfer_id = plan->transfer_id;
-          put_msg.chunk_hash = chunk_hash;
-          put_msg.plaintext_length = static_cast<std::uint64_t>(data.size());
-          put_msg.codec = "raw";
-          put_msg.encoded_length = static_cast<std::uint64_t>(data.size());
-          put_msg.attempt = 0;
-
-          spoink::protocol::FramePrefix put_pfx;
-          put_pfx.channel = spoink::protocol::Channel::kData;
-          put_pfx.message_type = spoink::protocol::MessageType::kChunkPut;
-          auto put_hdr = spoink::protocol::encode_chunk_put(put_msg);
-          put_pfx.header_length = static_cast<std::uint32_t>(put_hdr.size());
-          put_pfx.payload_length = static_cast<std::uint64_t>(data.size());
-          put_pfx.request_id = 0;
-
-          if (!conn.send_frame(put_pfx, put_hdr, data).has_value()) {
-            std::cerr << "error: failed to send CHUNK_PUT\n";
-            return 1;
-          }
-          ++total_sent;
-        }
-        if (total_sent == 0) {
-          std::cerr << "info: receiver already has all chunks\n";
-        }
+        if (!send_plan_chunks(eplan->plan, total_sent)) return 1;
+      } else if (const auto* eresume = std::get_if<spoink::session::EffResumeAccepted>(&eff)) {
+        // Build a synthetic TransferPlanMsg from the resume accept.
+        spoink::protocol::TransferPlanMsg plan;
+        plan.transfer_id = eresume->accept.transfer_id;
+        plan.session_capability = eresume->accept.session_capability;
+        plan.missing_chunk_hashes = eresume->accept.missing_chunk_hashes;
+        plan.plan_part = eresume->accept.plan_part;
+        plan.plan_final = eresume->accept.plan_final;
+        if (!send_plan_chunks(plan, total_sent)) return 1;
+      } else if (const auto* eresume_rej = std::get_if<spoink::session::EffResumeRejected>(&eff)) {
+        std::cerr << "error: resume rejected: " << eresume_rej->reject.reason << '\n';
+        return 1;
       } else if (std::get_if<spoink::session::EffChunkAck>(&eff)) {
         ++chunks_acked;
         std::cerr << "  chunk " << chunks_acked << '/' << total_sent << " acked\n";
@@ -333,10 +364,90 @@ int run_receiver_session(spoink::transport::TlsConnection& conn, const spoink::i
   std::optional<spoink::protocol::TransferPlanMsg> sent_plan;
   std::optional<std::array<std::byte, 16>> transfer_id;
 
+  // M3 per-file independent completion tracking.
+  struct PerFileState {
+    std::size_t unique_chunks{0};
+    std::size_t verified{0};
+    bool result_sent{false};
+    bool ok{false};
+  };
+  std::vector<PerFileState> per_file;
+  std::map<std::array<std::byte, 32>, std::vector<std::uint32_t>> chunk_to_files;
+
   std::size_t total_missing = 0;
   std::size_t chunks_stored = 0;
-  bool results_sent = false;
+  std::uint32_t files_results_sent = 0;
+  bool session_result_sent = false;
   bool done = false;
+
+  // Reconstruct a file, send FILE_RESULT, and check if SESSION_RESULT is due.
+  auto complete_file = [&](std::uint32_t fid) {
+    if (!manifest.has_value() || !transfer_id.has_value()) return;
+    if (per_file[fid].result_sent) return;
+    if (per_file[fid].verified < per_file[fid].unique_chunks) return;
+
+    per_file[fid].result_sent = true;
+    ++files_results_sent;
+
+    const auto& mf = manifest->files[fid];
+    std::filesystem::create_directories(output_dir);
+    auto staging_r = spoink::offline::reconstruct_verified_file(srk, output_dir, mf);
+    std::string file_state;
+    std::string file_err;
+    if (staging_r.has_value()) {
+      auto fin_r = spoink::offline::finalize_verified_file(*staging_r.value_if());
+      if (fin_r.has_value()) {
+        file_state = "COMPLETE";
+        per_file[fid].ok = true;
+        std::cerr << "received: " << mf.path << '\n';
+      } else {
+        file_state = "ERROR";
+        file_err = "finalize_failed";
+      }
+    } else {
+      file_state = "ERROR";
+      file_err = "reconstruct_failed";
+    }
+
+    spoink::session::SendFileResult sfr;
+    sfr.transfer_id = *transfer_id;
+    sfr.file_id = fid;
+    sfr.state = file_state;
+    sfr.error_code = file_err;
+    auto feff = sm.process(sfr);
+    for (const auto& fe : feff) {
+      if (const auto* sf = std::get_if<spoink::session::EffSendFrame>(&fe)) {
+        (void)conn.send_frame(sf->prefix, sf->header, sf->payload);
+      }
+    }
+
+    // Send SESSION_RESULT once all file results are out.
+    if (!session_result_sent && files_results_sent == static_cast<std::uint32_t>(per_file.size())) {
+      session_result_sent = true;
+      std::uint32_t files_ok = 0;
+      std::uint32_t files_fail = 0;
+      for (const auto& pf : per_file) {
+        if (pf.ok) {
+          ++files_ok;
+        } else {
+          ++files_fail;
+        }
+      }
+      spoink::session::SendSessionResult ssr;
+      ssr.transfer_id = *transfer_id;
+      ssr.state = (files_fail == 0) ? "COMPLETE" : "PARTIAL";
+      ssr.files_completed = files_ok;
+      ssr.files_failed = files_fail;
+      auto seff = sm.process(ssr);
+      for (const auto& se : seff) {
+        if (const auto* sf = std::get_if<spoink::session::EffSendFrame>(&se)) {
+          (void)conn.send_frame(sf->prefix, sf->header, sf->payload);
+        } else if (std::get_if<spoink::session::EffCloseConn>(&se)) {
+          done = true;
+        }
+      }
+    }
+  };
 
   while (!done) {
     auto frame_r = conn.read_frame();
@@ -378,9 +489,6 @@ int run_receiver_session(spoink::transport::TlsConnection& conn, const spoink::i
 
     auto effects = sm.process(spoink::session::MsgIn{pfx, std::move(hdr), std::move(pld)});
 
-    // We may need to inject additional inputs into SM within this loop
-    bool inject_results = false;
-
     for (const auto& eff : effects) {
       if (const auto* esf = std::get_if<spoink::session::EffSendFrame>(&eff)) {
         if (!conn.send_frame(esf->prefix, esf->header, esf->payload).has_value()) {
@@ -413,6 +521,8 @@ int run_receiver_session(spoink::transport::TlsConnection& conn, const spoink::i
           manifest_cbor.insert(manifest_cbor.end(), emdata->part.begin(), emdata->part.end());
           transfer_id = emdata->transfer_id;
         } else {
+          // Manifest fully received: decode and build per-file tracking.
+          transfer_id = emdata->transfer_id;
           auto manifest_r = spoink::offline::decode_manifest(manifest_cbor);
           if (!manifest_r.has_value()) {
             std::cerr << "error: failed to decode manifest\n";
@@ -420,7 +530,63 @@ int run_receiver_session(spoink::transport::TlsConnection& conn, const spoink::i
             return 1;
           }
           manifest = std::move(*manifest_r.value_if());
+          const std::size_t nfiles = manifest->files.size();
+          per_file.resize(nfiles);
 
+          // Build chunk→files map (unique per file).
+          for (std::uint32_t fid = 0; fid < static_cast<std::uint32_t>(nfiles); ++fid) {
+            std::set<std::array<std::byte, 32>> seen;
+            for (const auto& chunk : manifest->files[fid].chunks) {
+              auto h = chunk.digest.bytes();
+              if (seen.insert(h).second) {
+                ++per_file[fid].unique_chunks;
+                chunk_to_files[h].push_back(fid);
+              }
+            }
+          }
+
+          // Determine missing (deduplicated) and credit already-verified chunks.
+          std::set<std::array<std::byte, 32>> checked_global;
+          std::set<std::array<std::byte, 32>> missing_set;
+          for (std::uint32_t fid = 0; fid < static_cast<std::uint32_t>(nfiles); ++fid) {
+            std::set<std::array<std::byte, 32>> seen;
+            for (const auto& chunk : manifest->files[fid].chunks) {
+              auto h = chunk.digest.bytes();
+              if (!seen.insert(h).second) continue;  // skip dup within file
+              if (checked_global.insert(h).second) {
+                auto ok_r = meta.is_verified(chunk.digest);
+                bool have_it = ok_r.has_value() && *ok_r.value_if();
+                if (!have_it) {
+                  missing_set.insert(h);
+                } else {
+                  for (auto ref_fid : chunk_to_files[h]) {
+                    ++per_file[ref_fid].verified;
+                  }
+                }
+              }
+            }
+          }
+          total_missing = missing_set.size();
+
+          // Persist session in MetadataStore (M3 delta/dedup/resume).
+          if (sm.peer_id()) {
+            spoink::offline::AcceptManifestParams amp;
+            amp.transfer_id = emdata->transfer_id;
+            amp.peer_id = sm.peer_id()->bytes();
+            amp.destination_root = output_dir.string();
+            amp.manifest_cbor = manifest_cbor;
+            amp.manifest_digest = manifest->digest.bytes();
+            amp.manifest = *manifest;
+            for (std::uint32_t fid = 0; fid < static_cast<std::uint32_t>(nfiles); ++fid) {
+              spoink::offline::FileDecision fd;
+              fd.file_id = fid;
+              fd.accepted = true;
+              amp.file_decisions.push_back(fd);
+            }
+            (void)meta.accept_manifest(amp, now_ms());
+          }
+
+          // Build TRANSFER_PLAN from deduplicated missing set.
           spoink::protocol::TransferPlanMsg plan;
           plan.transfer_id = emdata->transfer_id;
           {
@@ -434,16 +600,8 @@ int run_receiver_session(spoink::transport::TlsConnection& conn, const spoink::i
           }
           plan.plan_part = 0;
           plan.plan_final = true;
-
-          for (const auto& file : manifest->files) {
-            for (const auto& chunk : file.chunks) {
-              auto ok_r = meta.is_verified(chunk.digest);
-              bool have_it = ok_r.has_value() && *ok_r.value_if();
-              if (!have_it) {
-                plan.missing_chunk_hashes.push_back(chunk.digest.bytes());
-                ++total_missing;
-              }
-            }
+          for (const auto& h : missing_set) {
+            plan.missing_chunk_hashes.push_back(h);
           }
 
           auto plan_hdr = spoink::protocol::encode_transfer_plan(plan);
@@ -459,8 +617,9 @@ int run_receiver_session(spoink::transport::TlsConnection& conn, const spoink::i
           }
           sent_plan = std::move(plan);
 
-          if (total_missing == 0) {
-            inject_results = true;
+          // Complete any files that are already fully verified.
+          for (std::uint32_t fid = 0; fid < static_cast<std::uint32_t>(nfiles); ++fid) {
+            complete_file(fid);
           }
         }
       } else if (const auto* echunk = std::get_if<spoink::session::EffChunkReceived>(&eff)) {
@@ -485,8 +644,16 @@ int run_receiver_session(spoink::transport::TlsConnection& conn, const spoink::i
           }
           ++chunks_stored;
           std::cerr << "  chunk " << chunks_stored << '/' << total_missing << " stored\n";
-          if (chunks_stored == total_missing) {
-            inject_results = true;
+
+          // Credit all files that reference this chunk and complete any that are done.
+          auto it = chunk_to_files.find(echunk->chunk_hash);
+          if (it != chunk_to_files.end()) {
+            for (auto ref_fid : it->second) {
+              if (!per_file[ref_fid].result_sent) {
+                ++per_file[ref_fid].verified;
+                complete_file(ref_fid);
+              }
+            }
           }
         } else {
           spoink::session::ChunkStoreFailed csf{};
@@ -503,69 +670,53 @@ int run_receiver_session(spoink::transport::TlsConnection& conn, const spoink::i
           std::cerr << "error: failed to store chunk\n";
           return 1;
         }
+      } else if (const auto* eresume = std::get_if<spoink::session::EffResumeReceived>(&eff)) {
+        // M3: resume request from sender — look up the PAUSED session and respond.
+        auto resume_r = meta.load_resume_state(sm.peer_id()->bytes(), eresume->request.transfer_id);
+        if (!resume_r.has_value()) {
+          spoink::protocol::ResumeRejectMsg reject_msg;
+          reject_msg.transfer_id = eresume->request.transfer_id;
+          reject_msg.reason = "session_not_found";
+          auto reff = sm.process(spoink::session::LocalResumeReject{reject_msg});
+          for (const auto& ae : reff) {
+            if (const auto* sf = std::get_if<spoink::session::EffSendFrame>(&ae)) {
+              (void)conn.send_frame(sf->prefix, sf->header, sf->payload);
+            }
+          }
+        } else {
+          const auto& rs = *resume_r.value_if();
+          spoink::protocol::ResumeAcceptMsg accept_msg;
+          accept_msg.transfer_id = eresume->request.transfer_id;
+          if (RAND_bytes(reinterpret_cast<unsigned char*>(accept_msg.session_capability.data()), 32) != 1) {
+            std::cerr << "error: RAND_bytes failed for resume capability\n";
+            conn.close();
+            return 1;
+          }
+          accept_msg.plan_part = 0;
+          accept_msg.plan_final = true;
+          accept_msg.missing_chunk_hashes = rs.missing_hashes;
+          for (const auto& fs : rs.file_states) {
+            if (fs.state != "Complete") {
+              accept_msg.accepted_file_states.push_back(fs.file_id);
+            }
+          }
+          // Store new capability as the sent_plan for DATA_BIND verification.
+          spoink::protocol::TransferPlanMsg resume_plan;
+          resume_plan.transfer_id = eresume->request.transfer_id;
+          resume_plan.session_capability = accept_msg.session_capability;
+          sent_plan = resume_plan;
+          auto reff = sm.process(spoink::session::LocalResumeAccept{accept_msg});
+          for (const auto& ae : reff) {
+            if (const auto* sf = std::get_if<spoink::session::EffSendFrame>(&ae)) {
+              (void)conn.send_frame(sf->prefix, sf->header, sf->payload);
+            }
+          }
+        }
       } else if (std::get_if<spoink::session::EffCloseConn>(&eff)) {
         done = true;
       } else if (const auto* eerr = std::get_if<spoink::session::EffProtocolError>(&eff)) {
         std::cerr << "protocol error: " << eerr->code << '\n';
         return 1;
-      }
-    }
-
-    // After processing all effects, check if we should reconstruct + send results
-    if (inject_results && !results_sent && manifest.has_value() && transfer_id.has_value()) {
-      results_sent = true;
-      std::filesystem::create_directories(output_dir);
-
-      std::uint32_t files_ok = 0;
-      std::uint32_t files_fail = 0;
-
-      for (std::uint32_t fid = 0; fid < static_cast<std::uint32_t>(manifest->files.size()); ++fid) {
-        const auto& mf = manifest->files[fid];
-        auto staging_r = spoink::offline::reconstruct_verified_file(srk, output_dir, mf);
-        std::string file_state;
-        std::string file_err;
-        if (staging_r.has_value()) {
-          auto fin_r = spoink::offline::finalize_verified_file(*staging_r.value_if());
-          if (fin_r.has_value()) {
-            file_state = "COMPLETE";
-            ++files_ok;
-            std::cerr << "received: " << mf.path << '\n';
-          } else {
-            file_state = "ERROR";
-            file_err = "finalize_failed";
-            ++files_fail;
-          }
-        } else {
-          file_state = "ERROR";
-          file_err = "reconstruct_failed";
-          ++files_fail;
-        }
-
-        spoink::session::SendFileResult sfr;
-        sfr.transfer_id = *transfer_id;
-        sfr.file_id = fid;
-        sfr.state = file_state;
-        sfr.error_code = file_err;
-        auto file_effects = sm.process(sfr);
-        for (const auto& fe : file_effects) {
-          if (const auto* sf = std::get_if<spoink::session::EffSendFrame>(&fe)) {
-            (void)conn.send_frame(sf->prefix, sf->header, sf->payload);
-          }
-        }
-      }
-
-      spoink::session::SendSessionResult ssr;
-      ssr.transfer_id = *transfer_id;
-      ssr.state = (files_fail == 0) ? "COMPLETE" : "PARTIAL";
-      ssr.files_completed = files_ok;
-      ssr.files_failed = files_fail;
-      auto sess_effects = sm.process(ssr);
-      for (const auto& se : sess_effects) {
-        if (const auto* sf = std::get_if<spoink::session::EffSendFrame>(&se)) {
-          (void)conn.send_frame(sf->prefix, sf->header, sf->payload);
-        } else if (std::get_if<spoink::session::EffCloseConn>(&se)) {
-          done = true;
-        }
       }
     }
   }
@@ -739,22 +890,29 @@ int cmd_peers(int argc, char* argv[]) {
 
 int cmd_send(int argc, char* argv[]) {
   if (argc < 4) {
-    std::cerr << "usage: spoink send <file> <host> [--port <p>]\n";
+    std::cerr << "usage: spoink send <host> <path>... [--port <p>]\n";
     return 2;
   }
 
-  std::filesystem::path src_path{argv[2]};
-  std::string host{argv[3]};
+  std::string host{argv[2]};
   std::uint16_t port = 7701;
   std::filesystem::path state_root = default_state_root();
+  std::vector<std::filesystem::path> src_paths;
 
-  for (int i = 4; i < argc; ++i) {
+  for (int i = 3; i < argc; ++i) {
     std::string_view arg{argv[i]};
     if (arg == "--port" && i + 1 < argc) {
       port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
     } else if (arg == "--state-root" && i + 1 < argc) {
       state_root = argv[++i];
+    } else if (arg[0] != '-') {
+      src_paths.emplace_back(argv[i]);
     }
+  }
+
+  if (src_paths.empty()) {
+    std::cerr << "error: no paths specified\n";
+    return 2;
   }
 
   auto id_r = spoink::identity::load_or_create_identity(state_root, "spoink");
@@ -776,57 +934,80 @@ int cmd_send(int argc, char* argv[]) {
   auto& meta = *meta_r.value_if();
   const auto srk = store_root(state_root);
 
-  // Read file
-  std::ifstream ifs(src_path, std::ios::binary);
-  if (!ifs) {
-    std::cerr << "error: cannot open file: " << src_path << '\n';
-    sqlite3_close(db);
-    return 1;
+  // Enumerate regular files from all source paths (expand directories).
+  std::vector<std::filesystem::path> files;
+  for (const auto& p : src_paths) {
+    std::error_code ec;
+    if (std::filesystem::is_directory(p, ec)) {
+      for (const auto& entry : std::filesystem::recursive_directory_iterator(p, ec)) {
+        if (entry.is_regular_file()) {
+          files.push_back(entry.path());
+        }
+      }
+    } else {
+      files.push_back(p);
+    }
   }
-  ifs.seekg(0, std::ios::end);
-  const auto file_size = static_cast<std::size_t>(ifs.tellg());
-  ifs.seekg(0, std::ios::beg);
-  std::vector<std::byte> file_bytes(file_size);
-  ifs.read(reinterpret_cast<char*>(file_bytes.data()), static_cast<std::streamsize>(file_size));
-  ifs.close();
+  if (files.empty()) {
+    std::cerr << "error: no regular files found in specified paths\n";
+    sqlite3_close(db);
+    return 2;
+  }
 
-  // Chunk the file
+  // Build manifest for all files.
   const auto profile = spoink::offline::rabin_v1_profile();
-  auto chunks_r = spoink::offline::chunk_bytes(file_bytes, profile);
-  if (!chunks_r.has_value()) {
-    std::cerr << "error: failed to chunk file\n";
-    sqlite3_close(db);
-    return 1;
-  }
-  const auto& raw_chunks = *chunks_r.value_if();
+  std::vector<spoink::offline::ManifestFile> manifest_files;
+  std::filesystem::create_directories(srk);
 
-  // Build manifest
-  auto file_digest_r = spoink::offline::sha256(file_bytes);
-  if (!file_digest_r.has_value()) {
-    std::cerr << "error: failed to hash file\n";
-    sqlite3_close(db);
-    return 1;
+  for (const auto& fpath : files) {
+    std::ifstream ifs(fpath, std::ios::binary);
+    if (!ifs) {
+      std::cerr << "error: cannot open file: " << fpath << '\n';
+      sqlite3_close(db);
+      return 1;
+    }
+    ifs.seekg(0, std::ios::end);
+    const auto file_size = static_cast<std::size_t>(ifs.tellg());
+    ifs.seekg(0, std::ios::beg);
+    std::vector<std::byte> file_bytes(file_size);
+    ifs.read(reinterpret_cast<char*>(file_bytes.data()), static_cast<std::streamsize>(file_size));
+    ifs.close();
+
+    auto chunks_r = spoink::offline::chunk_bytes(file_bytes, profile);
+    if (!chunks_r.has_value()) {
+      std::cerr << "error: failed to chunk file: " << fpath << '\n';
+      sqlite3_close(db);
+      return 1;
+    }
+    const auto& raw_chunks = *chunks_r.value_if();
+
+    auto file_digest_r = spoink::offline::sha256(file_bytes);
+    if (!file_digest_r.has_value()) {
+      std::cerr << "error: failed to hash file: " << fpath << '\n';
+      sqlite3_close(db);
+      return 1;
+    }
+
+    for (const auto& chunk : raw_chunks) {
+      auto inst_r = spoink::offline::install_verified_chunk(srk, chunk);
+      if (inst_r.has_value()) {
+        (void)meta.record_verified(chunk.digest, static_cast<std::uint64_t>(chunk.bytes.size()));
+      }
+    }
+
+    manifest_files.push_back(spoink::offline::ManifestFile{fpath.filename().string(),
+                                                            static_cast<std::uint64_t>(file_bytes.size()),
+                                                            *file_digest_r.value_if(), raw_chunks});
   }
-  spoink::offline::ManifestFile mf{src_path.filename().string(), static_cast<std::uint64_t>(file_bytes.size()),
-                                   *file_digest_r.value_if(), raw_chunks};
 
   const auto created_ms = now_ms();
-  auto manifest_r = spoink::offline::build_manifest({std::move(mf)}, profile, created_ms);
+  auto manifest_r = spoink::offline::build_manifest(std::move(manifest_files), profile, created_ms);
   if (!manifest_r.has_value()) {
     std::cerr << "error: failed to build manifest\n";
     sqlite3_close(db);
     return 1;
   }
   auto& manifest = *manifest_r.value_if();
-
-  // Install chunks to store
-  std::filesystem::create_directories(srk);
-  for (const auto& chunk : raw_chunks) {
-    auto inst_r = spoink::offline::install_verified_chunk(srk, chunk);
-    if (inst_r.has_value()) {
-      (void)meta.record_verified(chunk.digest, static_cast<std::uint64_t>(chunk.bytes.size()));
-    }
-  }
 
   // Connect
   spoink::transport::ConnectOptions conn_opts;
@@ -842,7 +1023,7 @@ int cmd_send(int argc, char* argv[]) {
   auto& conn = *conn_r.value_if();
 
   std::cerr << "connected to " << host << ':' << port << '\n';
-  return run_sender_session(conn, id, srk, manifest);
+  return run_sender_session(conn, id, srk, manifest, meta);
 }
 
 int cmd_receive(int argc, char* argv[]) {
@@ -879,6 +1060,9 @@ int cmd_receive(int argc, char* argv[]) {
   }
   auto& meta = *meta_r.value_if();
   const auto srk = store_root(state_root);
+
+  // M3 startup reconciliation: mark previously-active sessions Paused so they can be resumed.
+  (void)meta.reconcile_active_sessions(now_ms());
 
   // Listen for connection
   spoink::transport::ListenOptions listen_opts;

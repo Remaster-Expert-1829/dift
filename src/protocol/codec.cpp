@@ -1186,4 +1186,143 @@ support::Result<CancelMsg> decode_cancel(const std::vector<std::byte>& data) {
   return support::Result<CancelMsg>::success(std::move(msg));
 }
 
+// ── Resume encode/decode (M3) ─────────────────────────────────────────────────
+
+std::vector<std::byte> encode_resume_request(const ResumeRequestMsg& msg) {
+  CborEncoder enc;
+  enc.encode_map_header(3);
+  enc_kv_bytes(enc, "manifest_digest", msg.manifest_digest);
+  enc_kv_bytes(enc, "sender_peer_id", msg.sender_peer_id);
+  enc_kv_bytes(enc, "transfer_id", msg.transfer_id);
+  return enc.take();
+}
+
+std::vector<std::byte> encode_resume_accept(const ResumeAcceptMsg& msg) {
+  CborEncoder enc;
+  enc.encode_map_header(6);
+  enc.encode_text("accepted_file_states");
+  enc.encode_array_header(msg.accepted_file_states.size());
+  for (const auto s : msg.accepted_file_states) enc.encode_uint(s);
+  enc.encode_text("missing_chunk_hashes");
+  enc.encode_array_header(msg.missing_chunk_hashes.size());
+  for (const auto& h : msg.missing_chunk_hashes)
+    enc.encode_bytes(h.data(), h.size());
+  enc_kv_bool(enc, "plan_final", msg.plan_final);
+  enc_kv_uint(enc, "plan_part", msg.plan_part);
+  enc_kv_bytes(enc, "session_capability", msg.session_capability);
+  enc_kv_bytes(enc, "transfer_id", msg.transfer_id);
+  return enc.take();
+}
+
+std::vector<std::byte> encode_resume_reject(const ResumeRejectMsg& msg) {
+  CborEncoder enc;
+  enc.encode_map_header(2);
+  enc_kv_text(enc, "reason", msg.reason);
+  enc_kv_bytes(enc, "transfer_id", msg.transfer_id);
+  return enc.take();
+}
+
+support::Result<ResumeRequestMsg> decode_resume_request(const std::vector<std::byte>& data) {
+  CborDecoder dec{data};
+  auto cnt_r = dec.read_map_header();
+  if (!cnt_r.has_value()) return support::Result<ResumeRequestMsg>::failure(cnt_r.error());
+  ResumeRequestMsg msg;
+  for (std::uint64_t i = 0; i < *cnt_r.value_if(); ++i) {
+    auto key_r = dec.read_text(64);
+    if (!key_r.has_value()) return support::Result<ResumeRequestMsg>::failure(key_r.error());
+    const std::string& key = *key_r.value_if();
+    if (key == "transfer_id") {
+      auto r = dec_bytes16(dec);
+      if (!r.has_value()) return support::Result<ResumeRequestMsg>::failure(r.error());
+      msg.transfer_id = *r.value_if();
+    } else if (key == "manifest_digest") {
+      auto r = dec_bytes32(dec);
+      if (!r.has_value()) return support::Result<ResumeRequestMsg>::failure(r.error());
+      msg.manifest_digest = *r.value_if();
+    } else if (key == "sender_peer_id") {
+      auto r = dec_bytes32(dec);
+      if (!r.has_value()) return support::Result<ResumeRequestMsg>::failure(r.error());
+      msg.sender_peer_id = *r.value_if();
+    } else {
+      auto r = dec.skip();
+      if (!r.has_value()) return support::Result<ResumeRequestMsg>::failure(r.error());
+    }
+  }
+  return support::Result<ResumeRequestMsg>::success(std::move(msg));
+}
+
+support::Result<ResumeAcceptMsg> decode_resume_accept(const std::vector<std::byte>& data) {
+  CborDecoder dec{data};
+  auto cnt_r = dec.read_map_header();
+  if (!cnt_r.has_value()) return support::Result<ResumeAcceptMsg>::failure(cnt_r.error());
+  ResumeAcceptMsg msg;
+  for (std::uint64_t i = 0; i < *cnt_r.value_if(); ++i) {
+    auto key_r = dec.read_text(64);
+    if (!key_r.has_value()) return support::Result<ResumeAcceptMsg>::failure(key_r.error());
+    const std::string& key = *key_r.value_if();
+    if (key == "transfer_id") {
+      auto r = dec_bytes16(dec);
+      if (!r.has_value()) return support::Result<ResumeAcceptMsg>::failure(r.error());
+      msg.transfer_id = *r.value_if();
+    } else if (key == "session_capability") {
+      auto r = dec_bytes32(dec);
+      if (!r.has_value()) return support::Result<ResumeAcceptMsg>::failure(r.error());
+      msg.session_capability = *r.value_if();
+    } else if (key == "plan_part") {
+      auto r = dec.read_uint();
+      if (!r.has_value()) return support::Result<ResumeAcceptMsg>::failure(r.error());
+      msg.plan_part = static_cast<std::uint32_t>(*r.value_if());
+    } else if (key == "plan_final") {
+      auto r = dec.read_bool();
+      if (!r.has_value()) return support::Result<ResumeAcceptMsg>::failure(r.error());
+      msg.plan_final = *r.value_if();
+    } else if (key == "accepted_file_states") {
+      auto arr_r = dec.read_array_header();
+      if (!arr_r.has_value()) return support::Result<ResumeAcceptMsg>::failure(arr_r.error());
+      for (std::uint64_t j = 0; j < *arr_r.value_if(); ++j) {
+        auto v = dec.read_uint();
+        if (!v.has_value()) return support::Result<ResumeAcceptMsg>::failure(v.error());
+        msg.accepted_file_states.push_back(static_cast<std::uint32_t>(*v.value_if()));
+      }
+    } else if (key == "missing_chunk_hashes") {
+      auto arr_r = dec.read_array_header();
+      if (!arr_r.has_value()) return support::Result<ResumeAcceptMsg>::failure(arr_r.error());
+      for (std::uint64_t j = 0; j < *arr_r.value_if(); ++j) {
+        auto r = dec_bytes32(dec);
+        if (!r.has_value()) return support::Result<ResumeAcceptMsg>::failure(r.error());
+        msg.missing_chunk_hashes.push_back(*r.value_if());
+      }
+    } else {
+      auto r = dec.skip();
+      if (!r.has_value()) return support::Result<ResumeAcceptMsg>::failure(r.error());
+    }
+  }
+  return support::Result<ResumeAcceptMsg>::success(std::move(msg));
+}
+
+support::Result<ResumeRejectMsg> decode_resume_reject(const std::vector<std::byte>& data) {
+  CborDecoder dec{data};
+  auto cnt_r = dec.read_map_header();
+  if (!cnt_r.has_value()) return support::Result<ResumeRejectMsg>::failure(cnt_r.error());
+  ResumeRejectMsg msg;
+  for (std::uint64_t i = 0; i < *cnt_r.value_if(); ++i) {
+    auto key_r = dec.read_text(64);
+    if (!key_r.has_value()) return support::Result<ResumeRejectMsg>::failure(key_r.error());
+    const std::string& key = *key_r.value_if();
+    if (key == "transfer_id") {
+      auto r = dec_bytes16(dec);
+      if (!r.has_value()) return support::Result<ResumeRejectMsg>::failure(r.error());
+      msg.transfer_id = *r.value_if();
+    } else if (key == "reason") {
+      auto r = dec.read_text(128);
+      if (!r.has_value()) return support::Result<ResumeRejectMsg>::failure(r.error());
+      msg.reason = *r.value_if();
+    } else {
+      auto r = dec.skip();
+      if (!r.has_value()) return support::Result<ResumeRejectMsg>::failure(r.error());
+    }
+  }
+  return support::Result<ResumeRejectMsg>::success(std::move(msg));
+}
+
 }  // namespace spoink::protocol

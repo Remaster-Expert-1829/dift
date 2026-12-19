@@ -1,3 +1,117 @@
+# M3-001 Builder Implementation Report
+
+- Task ID: `M3-001`
+- Branch: `feature/m3-001-multi-file-resume`
+- Status: `READY_FOR_REVIEW`
+- Report date: 2026-12-19
+
+## Summary
+
+M3-001 extends the M2-001 secure-transfer engine to multi-file batches with cross-file deduplication, resume-after-crash, and persistent transfer-session state. All M2 interfaces are reused without forking. The wire protocol gains three new message types (RESUME_REQUEST 0x27, RESUME_ACCEPT 0x28, RESUME_REJECT 0x29) and the session state machine gains a `kResumePending` state. MetadataStore gains six new M3 operations. The CLI `cmd_send` and `cmd_receive` are rewritten for multi-file flows.
+
+---
+
+## Files created or modified this task
+
+### Modified source files
+
+| File | Change summary |
+|---|---|
+| `include/spoink/offline/offline.h` | Added M3 session types: `FileDecision`, `AcceptManifestParams`, `FileResumeState`, `ResumeState`. Added M3 MetadataStore methods: `accept_manifest`, `load_resume_state`, `query_path_conflicts`, `count_active_sessions`, `transition_session`, `mark_file_complete`, `record_sender_session`, `find_paused_sender_session`, `reconcile_active_sessions`. |
+| `src/offline/offline.cpp` | Implemented all six new M3 MetadataStore methods. Removed `rand_transfer_id()` (transfer_id is now caller-provided). `accept_manifest` returns `Result<void>`; uses `params.transfer_id` from SESSION_ACCEPT. Added `reconcile_active_sessions`: resets IN_FLIGHT→NEEDED chunks and Active→Paused sessions on startup. |
+| `include/spoink/protocol/codec.h` | Added `ResumeRequestMsg`, `ResumeAcceptMsg`, `ResumeRejectMsg`. Added encode/decode declarations for all three. |
+| `src/protocol/codec.cpp` | Implemented `encode_resume_request/accept/reject` and `decode_resume_request/accept/reject`. CBOR canonical encoding with 6-entry map for RESUME_ACCEPT, 3-entry for REQUEST and REJECT. |
+| `include/spoink/session/state_machine.h` | Added `kResumePending` state. Added M3 inputs: `StartResume`, `LocalResumeAccept`, `LocalResumeReject`. Added M3 effects: `EffResumeReceived`, `EffResumeAccepted`, `EffResumeRejected`. Added `pending_resume_request_` private field. |
+| `src/session/state_machine.cpp` | Added resume message dispatch in `process()` and `handle_msg()`. Added six resume handler methods. Removed M2 single-file restriction (`file_count != 1` guard) from `handle_session_offer`. |
+| `src/cli/main.cpp` | `run_sender_session`: added `MetadataStore& meta` parameter; detects paused sessions via `find_paused_sender_session`; sends `StartResume` on resume path; handles `EffResumeAccepted/Rejected`. `run_receiver_session`: multi-file per-file independent completion via `PerFileState` + `chunk_to_files`; calls `accept_manifest`; handles `EffResumeReceived`. `cmd_send`: rewritten for multi-file; collects paths, expands directories. `cmd_receive`: added `reconcile_active_sessions` startup call. |
+| `CMakeLists.txt` | Added `metadata_m3_test.cpp` to `spoink_offline_tests`; added `resume_codec_test.cpp` and `state_machine_m3_test.cpp` to `spoink_m2_unit_tests`. |
+
+### New test files
+
+| File | Coverage |
+|---|---|
+| `tests/unit/metadata_m3_test.cpp` | `accept_manifest` persists session+chunks; pre-existing chunks get VERIFIED state; `reconcile_active_sessions` marks Active→Paused; `transition_session` CAS rejects wrong expected state. |
+| `tests/unit/resume_codec_test.cpp` | Encode/decode round-trip for `ResumeRequestMsg`, `ResumeAcceptMsg` (with/without hashes), `ResumeRejectMsg`; truncated input rejection. |
+| `tests/unit/state_machine_m3_test.cpp` | Sender `kReady→kResumePending` on `StartResume`; receiver `kResumePending→kTransferring` on `LocalResumeAccept`; receiver `kResumePending→kReady` on `LocalResumeReject`; sender `kResumePending→kTransferring` on RESUME_ACCEPT; multi-file SESSION_OFFER accepted (3 files, no single-file guard). |
+
+---
+
+## Protocol additions
+
+### Message types
+
+| Opcode | Name | Direction | Purpose |
+|---|---|---|---|
+| 0x27 | RESUME_REQUEST | Sender → Receiver | Resume a paused transfer; carries transfer_id, manifest_digest, sender_peer_id |
+| 0x28 | RESUME_ACCEPT | Receiver → Sender | Accepts resume; carries new session_capability, accepted file states, missing chunk list |
+| 0x29 | RESUME_REJECT | Receiver → Sender | Rejects resume; carries reason string |
+
+### State machine states added
+
+| State | From | To | Trigger |
+|---|---|---|---|
+| `kResumePending` | `kReady` | — | Sender: `StartResume`; Receiver: RESUME_REQUEST |
+| — | `kResumePending` | `kTransferring` | Sender: RESUME_ACCEPT; Receiver: `LocalResumeAccept` |
+| — | `kResumePending` | `kError` | Sender: RESUME_REJECT (with EffCloseConn) |
+| — | `kResumePending` | `kReady` | Receiver: `LocalResumeReject` |
+
+---
+
+## MetadataStore schema (unchanged, version 1)
+
+No schema migration required. All M3 state is tracked using existing tables: `transfer_sessions`, `transfer_files`, `session_chunks`, `chunk_catalog`, `file_chunk_refs`, `chunk_leases`, `trusted_peers`.
+
+---
+
+## Key design decisions
+
+1. **caller-provided transfer_id**: `AcceptManifestParams.transfer_id` is set from the SESSION_ACCEPT message (established by receiver before manifest arrives). `accept_manifest` does not generate IDs.
+2. **Cross-file dedup**: Receiver builds a `std::set<hash>` over all missing chunks across all files; TRANSFER_PLAN contains each unique hash once. Session_chunks table enforces uniqueness by (transfer_id, chunk_hash).
+3. **Per-file independent completion**: `PerFileState` + `chunk_to_files` map credits all files referencing each received chunk. Files complete independently; SESSION_RESULT is sent when all accepted files complete.
+4. **Resume capability rotation**: Receiver generates a fresh 32-byte `session_capability` on each RESUME_ACCEPT. Stored in `sent_plan` for DATA_BIND verification on the resume data connection.
+5. **Startup reconciliation**: `cmd_receive` calls `reconcile_active_sessions` before accepting connections, resetting any sessions that were left Active by a crash.
+
+---
+
+## Security constraints honored
+
+- Ed25519 only. No other key types accepted or generated.
+- TLS 1.3 only. No fallback. 0-RTT disabled. ed25519 signature algorithms only. TLS compression disabled.
+- M1/M2 interfaces reused without forking. No duplication of M1/M2 code.
+- M0/M1/M2 audit history preserved (`agent/task.md`, `agent/tasks/M1-001.md`, `agent/tasks/M2-001.md` unmodified).
+
+---
+
+## Behavioral changes from M2
+
+- `cmd_send` now accepts multiple `<path>` arguments and expands directories recursively.
+- `cmd_receive` runs startup reconciliation before accepting connections.
+- SESSION_OFFER no longer restricted to `file_count == 1`; multi-file manifests are fully supported.
+- Receiver performs cross-file chunk deduplication before sending TRANSFER_PLAN.
+- Paused transfer sessions can be resumed via the RESUME_REQUEST/ACCEPT handshake.
+
+---
+
+## Remaining blockers
+
+None for M3-001 Builder submission.
+
+---
+
+## Areas requiring focused review
+
+1. **`accept_manifest` atomicity**: SQLite WAL-mode transaction covers transfer_sessions, transfer_files, session_chunks, file_chunk_refs inserts. Reviewer should verify rollback on any failure.
+2. **Cross-file dedup**: session_chunks UNIQUE constraint on (transfer_id, chunk_hash); TRANSFER_PLAN de-duplication via `std::set`.
+3. **Resume capability rotation**: new 32-byte RAND_bytes token per RESUME_ACCEPT; sent_plan updated for DATA_BIND.
+4. **reconcile_active_sessions idempotency**: UPDATE idempotent; safe to call multiple times.
+5. **State machine resume transitions**: verify kResumePending is unreachable from kTransferring/kDraining/kComplete.
+
+---
+
+*Prior M2-001, M1-001, and M0 reports archived below.*
+
+---
+
 # M1-001 Builder Implementation Report
 
 - Task ID: `M1-001`
