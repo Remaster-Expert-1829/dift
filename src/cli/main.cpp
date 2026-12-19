@@ -672,7 +672,8 @@ int run_receiver_session(spoink::transport::TlsConnection& conn, const spoink::i
         }
       } else if (const auto* eresume = std::get_if<spoink::session::EffResumeReceived>(&eff)) {
         // M3: resume request from sender — look up the PAUSED session and respond.
-        auto resume_r = meta.load_resume_state(sm.peer_id()->bytes(), eresume->request.transfer_id);
+        auto resume_r = meta.load_resume_state(sm.peer_id()->bytes(), eresume->request.transfer_id,
+                                               eresume->request.manifest_digest);
         if (!resume_r.has_value()) {
           spoink::protocol::ResumeRejectMsg reject_msg;
           reject_msg.transfer_id = eresume->request.transfer_id;

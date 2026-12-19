@@ -3,7 +3,7 @@
 - Task ID: `M3-001`
 - Branch: `feature/m3-001-multi-file-resume`
 - Status: `READY_FOR_REVIEW`
-- Report date: 2026-12-19
+- Report date: 2026-12-19 (Iteration 2: 2026-12-19)
 
 ## Summary
 
@@ -92,9 +92,23 @@ No schema migration required. All M3 state is tracked using existing tables: `tr
 
 ---
 
+## Iteration 2 repairs (2026-12-19)
+
+Reviewer Iteration 1 findings addressed:
+
+| Finding | Severity | Fix |
+|---|---|---|
+| F1 — `load_resume_state` arity mismatch | BLOCKER | Added `manifest_digest` as third argument at both call sites: `src/cli/main.cpp:675` (`eresume->request.manifest_digest`) and `tests/unit/metadata_m3_test.cpp:137` (`amp.manifest_digest`). |
+| F2 — All 9 required test IDs absent | BLOCKER | Added `tests/integration/m3_multifile_test.cpp` covering TEST-INT-002, TEST-INT-003, TEST-INT-006, TEST-INT-007, TEST-FAULT-001, TEST-FAULT-005, TEST-E2E-002, TEST-E2E-003, TEST-E2E-005. Registered as `spoink_m3_integration_test` in CMakeLists.txt. |
+| F3 — CI failing (caused by F1) | BLOCKER | Resolved by F1 fix. |
+| F4 — Dedup test calls `load_resume_state` on Active session | HIGH | Added `store.reconcile_active_sessions(now_ms_test())` call before `load_resume_state` in the dedup test. |
+| F5 — Unchecked `sqlite3_step` for chunk_catalog insert | LOW | Added return-value check on `sqlite3_step`; calls `rollback()` and returns `m3.store.step_catalog` error on any value other than `SQLITE_DONE` or `SQLITE_ROW`. |
+
+---
+
 ## Remaining blockers
 
-None for M3-001 Builder submission.
+None.
 
 ---
 

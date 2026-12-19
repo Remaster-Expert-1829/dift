@@ -145,6 +145,11 @@ if(BUILD_TESTING)
   set_target_properties(spoink_offline_integration_test PROPERTIES CXX_EXTENSIONS OFF)
   catch_discover_tests(spoink_offline_integration_test)
 
+  add_executable(spoink_m3_integration_test tests/integration/m3_multifile_test.cpp)
+  target_link_libraries(spoink_m3_integration_test PRIVATE spoink::offline Catch2::Catch2WithMain)
+  set_target_properties(spoink_m3_integration_test PROPERTIES CXX_EXTENSIONS OFF)
+  catch_discover_tests(spoink_m3_integration_test)
+
   add_executable(spoink_m2_unit_tests
     tests/unit/identity_test.cpp
     tests/unit/framing_test.cpp

@@ -132,9 +132,11 @@ TEST_CASE("M3 accept_manifest: pre-existing chunk has session_chunk state=VERIFI
   amp.file_decisions.push_back(fd);
 
   REQUIRE(store.accept_manifest(amp, now_ms_test()).has_value());
+  // Session starts Active; load_resume_state requires Paused.
+  REQUIRE(store.reconcile_active_sessions(now_ms_test()).has_value());
 
   // load_resume_state should return an empty missing_hashes list (all VERIFIED)
-  auto resume_r = store.load_resume_state(amp.peer_id, amp.transfer_id);
+  auto resume_r = store.load_resume_state(amp.peer_id, amp.transfer_id, amp.manifest_digest);
   REQUIRE(resume_r.has_value());
   const auto& rs = *resume_r.value_if();
   CHECK(rs.missing_hashes.empty());

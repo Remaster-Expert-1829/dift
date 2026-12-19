@@ -1197,8 +1197,12 @@ support::Result<void> MetadataStore::accept_manifest(const AcceptManifestParams&
         sqlite3_bind_blob(stmt, 1, cdigest.data(), 32, SQLITE_TRANSIENT);
         sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(chunk.bytes.size()));
         sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(now_ms));
-        sqlite3_step(stmt);
+        const int step_rc = sqlite3_step(stmt);
         sqlite3_finalize(stmt);
+        if (step_rc != SQLITE_DONE && step_rc != SQLITE_ROW) {
+          rollback();
+          return support::Result<void>::failure(make_resource("m3.store.step_catalog"));
+        }
       }
 
       {
