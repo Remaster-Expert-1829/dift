@@ -1,8 +1,10 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -82,6 +84,40 @@ struct ReconciliationReport {
   std::size_t quarantined_blobs = 0U;
 };
 
+// ── M3 session types ──────────────────────────────────────────────────────────
+
+// Application-layer accept/reject decision for one file in an offer.
+struct FileDecision {
+  std::uint32_t file_id{0};
+  bool accepted{false};
+  std::string rejection_reason;
+};
+
+// Parameters for accept_manifest: persists a new RECEIVER session in one transaction.
+struct AcceptManifestParams {
+  std::array<std::byte, 16> transfer_id{};  // caller-provided (from SESSION_ACCEPT)
+  std::array<std::byte, 32> peer_id{};
+  std::string destination_root;
+  std::vector<std::byte> manifest_cbor;
+  std::array<std::byte, 32> manifest_digest{};
+  std::uint32_t protocol_major{1};
+  std::uint32_t protocol_minor{0};
+  std::uint32_t manifest_schema{1};
+  bool overwrite_allowed{false};
+  std::vector<FileDecision> file_decisions;
+  CanonicalManifest manifest;
+};
+
+struct FileResumeState {
+  std::uint32_t file_id{0};
+  std::string state;
+};
+
+struct ResumeState {
+  std::vector<std::array<std::byte, 32>> missing_hashes;
+  std::vector<FileResumeState> file_states;
+};
+
 struct GcPolicy {
   std::uint64_t grace_period_ms = 0U;
   bool require_explicit = true;
@@ -156,6 +192,52 @@ class MetadataStore {
   // Dirty marker: write before mutations, clear after successful reconciliation
   [[nodiscard]] support::Result<void> set_dirty(bool dirty);
   [[nodiscard]] support::Result<bool> is_dirty() const;
+
+  // ── M3 session lifecycle ──────────────────────────────────────────────────
+
+  // Persist a new RECEIVER session, all files, chunk refs, and session_chunks in one transaction.
+  // session_chunks.state = VERIFIED for chunks already in catalog, NEEDED otherwise.
+  [[nodiscard]] support::Result<void> accept_manifest(const AcceptManifestParams& params, std::uint64_t now_ms);
+
+  // Load a PAUSED RECEIVER session and reconcile session_chunks for resume.
+  // IN_FLIGHT chunks are re-checked against catalog; FAILED chunks become NEEDED.
+  [[nodiscard]] support::Result<ResumeState> load_resume_state(const std::array<std::byte, 32>& peer_id,
+                                                               const std::array<std::byte, 16>& transfer_id,
+                                                               const std::array<std::byte, 32>& manifest_digest);
+
+  // Return subset of candidate_paths that are reserved by active (non-terminal) sessions.
+  // exclude_transfer_id omits one session (the current session being accepted).
+  [[nodiscard]] support::Result<std::vector<std::string>> query_path_conflicts(
+      const std::string& destination_root, const std::vector<std::string>& candidate_paths,
+      const std::optional<std::array<std::byte, 16>>& exclude_transfer_id);
+
+  // Count non-terminal RECEIVER sessions.
+  [[nodiscard]] support::Result<std::uint32_t> count_active_sessions();
+
+  // CAS state transition: fails if the session is not in expected_state.
+  [[nodiscard]] support::Result<void> transition_session(const std::array<std::byte, 16>& transfer_id,
+                                                         const std::string& expected_state,
+                                                         const std::string& new_state, const std::string& reason,
+                                                         std::uint64_t now_ms);
+
+  // Mark one file terminal; updates completed_at_ms.
+  [[nodiscard]] support::Result<void> mark_file_complete(const std::array<std::byte, 16>& transfer_id,
+                                                         std::uint32_t file_id, const std::string& state,
+                                                         std::uint64_t now_ms);
+
+  // Persist a SENDER session so it can be resumed after disconnect.
+  [[nodiscard]] support::Result<void> record_sender_session(const std::array<std::byte, 32>& peer_id,
+                                                            const std::array<std::byte, 16>& transfer_id,
+                                                            const std::array<std::byte, 32>& manifest_digest,
+                                                            const std::vector<std::byte>& manifest_cbor,
+                                                            std::uint64_t now_ms);
+
+  // Look up a PAUSED SENDER session for the given peer and manifest.
+  [[nodiscard]] support::Result<std::optional<std::array<std::byte, 16>>> find_paused_sender_session(
+      const std::array<std::byte, 32>& peer_id, const std::array<std::byte, 32>& manifest_digest);
+
+  // Startup reconciliation: mark all Active sessions Paused and reset IN_FLIGHT chunks to NEEDED.
+  [[nodiscard]] support::Result<void> reconcile_active_sessions(std::uint64_t now_ms);
 
  private:
   explicit MetadataStore(sqlite3* database) : database_(database) {}

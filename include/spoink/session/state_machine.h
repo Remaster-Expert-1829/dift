@@ -30,6 +30,7 @@ enum class State : std::uint8_t {
   kPlanSending,        // Receiver: manifest complete; about to send TRANSFER_PLAN
   kTransferring,       // Chunks flowing (sender sending, receiver ACKing)
   kDraining,           // Sender: all chunks sent; waiting for FILE/SESSION_RESULT
+  kResumePending,      // M3: resume handshake in progress (both roles)
   kComplete,
   kCancelled,
   kError,
@@ -99,8 +100,25 @@ struct SendSessionResult {
   std::uint32_t files_failed{0};
 };
 
+// Caller signals: initiate a resume session (sender side — M3).
+struct StartResume {
+  support::PeerId peer_id;
+  protocol::ResumeRequestMsg request;
+};
+
+// Caller signals: accept the resume request (receiver side — M3).
+struct LocalResumeAccept {
+  protocol::ResumeAcceptMsg accept;
+};
+
+// Caller signals: reject the resume request (receiver side — M3).
+struct LocalResumeReject {
+  protocol::ResumeRejectMsg reject;
+};
+
 using Input = std::variant<MsgIn, ConnClosed, TimerFired, StartSender, LocalAccept, LocalReject, ChunkStored,
-                           ChunkStoreFailed, SendFileResult, SendSessionResult>;
+                           ChunkStoreFailed, SendFileResult, SendSessionResult, StartResume, LocalResumeAccept,
+                           LocalResumeReject>;
 
 // ── Effects ──────────────────────────────────────────────────────────────────
 
@@ -168,9 +186,21 @@ struct EffProtocolError {
   std::string code;
 };
 
-using Effect = std::variant<EffSendFrame, EffCloseConn, EffSetTimer, EffCancelTimer, EffOfferReceived, EffAccepted,
-                            EffRejected, EffPlanReceived, EffChunkAck, EffChunkNack, EffFileResult, EffSessionResult,
-                            EffManifestData, EffChunkReceived, EffProtocolError>;
+// M3 resume effects.
+struct EffResumeReceived {
+  protocol::ResumeRequestMsg request;
+};
+struct EffResumeAccepted {
+  protocol::ResumeAcceptMsg accept;
+};
+struct EffResumeRejected {
+  protocol::ResumeRejectMsg reject;
+};
+
+using Effect =
+    std::variant<EffSendFrame, EffCloseConn, EffSetTimer, EffCancelTimer, EffOfferReceived, EffAccepted, EffRejected,
+                 EffPlanReceived, EffChunkAck, EffChunkNack, EffFileResult, EffSessionResult, EffManifestData,
+                 EffChunkReceived, EffProtocolError, EffResumeReceived, EffResumeAccepted, EffResumeRejected>;
 
 // ── State machine ─────────────────────────────────────────────────────────────
 //
@@ -219,6 +249,12 @@ class SessionStateMachine {
   std::vector<Effect> handle_chunk_store_failed(const ChunkStoreFailed& cmd);
   std::vector<Effect> handle_send_file_result(const SendFileResult& cmd);
   std::vector<Effect> handle_send_session_result(const SendSessionResult& cmd);
+  std::vector<Effect> handle_start_resume(const StartResume& cmd);
+  std::vector<Effect> handle_local_resume_accept(const LocalResumeAccept& cmd);
+  std::vector<Effect> handle_local_resume_reject(const LocalResumeReject& cmd);
+  std::vector<Effect> handle_resume_request(const protocol::ResumeRequestMsg& msg);
+  std::vector<Effect> handle_resume_accept(const protocol::ResumeAcceptMsg& msg);
+  std::vector<Effect> handle_resume_reject(const protocol::ResumeRejectMsg& msg);
 
   std::vector<Effect> protocol_error(const char* code);
   EffSendFrame make_send(protocol::Channel ch, protocol::MessageType mt, std::vector<std::byte> header,
@@ -249,6 +285,9 @@ class SessionStateMachine {
   // Pending manifest (sender)
   std::vector<std::byte> pending_manifest_cbor_;
   std::uint32_t manifest_parts_sent_{0};
+
+  // M3 resume state (receiver holds this between kResumePending and decision)
+  std::optional<protocol::ResumeRequestMsg> pending_resume_request_;
 
   static constexpr std::uint32_t kTimerHandshake = 1;
   static constexpr std::uint32_t kTimerIdle = 2;

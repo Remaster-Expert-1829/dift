@@ -2,8 +2,8 @@
 
 - **Task ID:** `M3-001`
 - **Task specification:** `agent/tasks/M3-001.md`
-- **Status:** Ready for Architect assessment
-- **Branch:** (not yet created)
+- **Status:** READY_FOR_REVIEW — Builder complete, PR #6 open
+- **Branch:** `feature/m3-001-multi-file-resume` (HEAD `521f015`)
 
 ## Completed tasks
 
